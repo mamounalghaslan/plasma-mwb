@@ -1,50 +1,68 @@
 // plasmoid/contents/ui/main.qml
 import QtQuick
-import QtQuick.Layouts
 import org.kde.plasma.plasmoid
-import org.kde.plasma.components as PlasmaComponents
-import org.kde.kirigami as Kirigami
+import org.kde.plasma.core as PlasmaCore
 
 PlasmoidItem {
     id: root
 
     readonly property Daemon daemon: Daemon {}
 
-    Plasmoid.icon: "input-mouse"
-
-    toolTipMainText: i18n("Mouse Without Borders")
-    toolTipSubText: daemon.running ? daemon.state : i18n("Service not running")
-
-    fullRepresentation: ColumnLayout {
-        Layout.preferredWidth: Kirigami.Units.gridUnit * 18
-        Layout.preferredHeight: Kirigami.Units.gridUnit * 10
-
-        PlasmaComponents.Label { text: "running: " + root.daemon.running }
-        PlasmaComponents.Label { text: "state: " + root.daemon.state }
-        PlasmaComponents.Label { text: "host: " + root.daemon.host }
-        PlasmaComponents.Label { text: "machineName: " + root.daemon.machineName }
-        PlasmaComponents.Label { text: "remoteName: " + root.daemon.remoteName }
-        PlasmaComponents.Label { text: "hasFocus: " + root.daemon.hasFocus }
-        PlasmaComponents.Label { text: "connectedSince: " + root.daemon.connectedSince }
-        PlasmaComponents.Label { text: "lastError: " + root.daemon.lastError }
-        PlasmaComponents.Label { text: "configured: " + root.daemon.configured }
+    // Icon names verified against Breeze on 2026-08-27. Do not substitute
+    // "dialog-error-symbolic" — it is not in the theme.
+    readonly property string iconName: {
+        if (!daemon.running) {
+            return "state-offline";
+        }
+        switch (daemon.state) {
+        case "connected":   return "input-mouse";
+        case "connecting":  return "network-connect";
+        case "error":       return "state-error";
+        default:            return "network-disconnect";
+        }
     }
 
-    // Verification probe. Nobody can read a window from a shell, so the same
-    // values the labels show are also logged. Steps 3-5 grep for these lines.
-    // Task 3 deletes this file wholesale, probe included.
-    Connections {
-        target: root.daemon
-        function onRevisionChanged() {
-            console.log("mwb-probe",
-                "running=" + root.daemon.running,
-                "state=" + root.daemon.state,
-                "host=" + root.daemon.host,
-                "remote=" + root.daemon.remoteName,
-                "focus=" + root.daemon.hasFocus,
-                "since=" + root.daemon.connectedSince,
-                "configured=" + root.daemon.configured,
-                "err=" + root.daemon.lastError)
+    Plasmoid.icon: iconName
+
+    // Keep the icon in the tray when connected or broken; let it collapse into
+    // the overflow when there is nothing to say.
+    Plasmoid.status: {
+        if (!daemon.running || daemon.state === "disconnected") {
+            return PlasmaCore.Types.PassiveStatus;
         }
+        if (daemon.state === "error") {
+            return PlasmaCore.Types.NeedsAttentionStatus;
+        }
+        return PlasmaCore.Types.ActiveStatus;
+    }
+
+    toolTipMainText: i18n("Mouse Without Borders")
+    toolTipSubText: {
+        if (!daemon.running) {
+            return i18n("Service not running");
+        }
+        switch (daemon.state) {
+        case "connected":
+            return daemon.hasFocus
+                ? i18n("Receiving input from %1", daemon.remoteName)
+                : i18n("Connected to %1", daemon.remoteName);
+        case "connecting":
+            return i18n("Connecting to %1…", daemon.host);
+        case "error":
+            return daemon.lastError;
+        default:
+            return i18n("Disconnected");
+        }
+    }
+
+    // Sub-files cannot see this file's ids, so everything they need is bound
+    // here explicitly.
+    compactRepresentation: CompactRepresentation {
+        plasmoidItem: root
+        daemon: root.daemon
+    }
+
+    fullRepresentation: FullRepresentation {
+        daemon: root.daemon
     }
 }
