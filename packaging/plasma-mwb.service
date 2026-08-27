@@ -1,0 +1,15 @@
+[Unit]
+Description=Mouse Without Borders client for Plasma
+Documentation=https://github.com/mamounalghaslan/plasma-mwb
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/mwbd
+Restart=on-failure
+RestartSec=5
+Slice=session.slice
+
+[Install]
+WantedBy=graphical-session.target
