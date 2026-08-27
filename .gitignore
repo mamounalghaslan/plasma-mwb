@@ -1,0 +1,30 @@
+# --- Go daemon (mwbd) ---
+/mwbd
+/cmd/mwbd/mwbd
+*.test
+*.out
+/dist/
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# --- Local agent artifacts: never commit ---
+docs/superpowers/
+specs/
+checkpoints/
+spec-*
+checkpoint-*
+*-spec.md
+*.spec.md
+*-checkpoint.md
+*.checkpoint.md
+.codex
+.codex/
+
+# --- Local secrets: the MWB security key must never be committed ---
+config.toml
+*.local.toml
