@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/config"
@@ -16,10 +17,28 @@ import (
 // connect loop watches both and is woken through kick.
 type app struct {
 	mu      sync.Mutex
-	cfgPath string
 	cfg     *config.Config
 	enabled bool
 	conn    io.Closer
+	// closed latches once the daemon is shutting down, so a dial that
+	// completes during the shutdown window is not adopted.
+	closed bool
+	// gen counts config changes. connectLoop captures it before dialling and
+	// re-checks it afterwards, so a SetConfig issued mid-dial cannot leave the
+	// daemon pinned to the old host.
+	gen int
+	// selfClosed records that the read error connectLoop is about to see was
+	// caused by our own closeConn (Disconnect or SetConfig), not by the peer.
+	selfClosed bool
+
+	// resetBackoff asks connectLoop to restart the retry schedule. Connect is
+	// specified as "idempotent; resets backoff", and the backoff itself lives
+	// in the loop goroutine, so this flag is the handoff.
+	resetBackoff atomic.Bool
+
+	// cfgPath is immutable after newApp, so it is read without a.mu. An empty
+	// path means "do not persist" (--fake mode).
+	cfgPath string
 
 	store *state.Store
 	kick  chan struct{}
@@ -35,36 +54,76 @@ func newApp(cfgPath string, cfg *config.Config, store *state.Store) *app {
 	}
 }
 
-// snapshot returns a COPY of the current config and the enable flag. It must
-// be a copy: connectLoop reads these fields without holding a.mu while
-// SetConfig writes them under it.
-func (a *app) snapshot() (*config.Config, bool) {
+// snapshot returns a COPY of the current config, the enable flag, and the
+// config generation. It must be a copy: connectLoop reads these fields without
+// holding a.mu while SetConfig writes them under it.
+func (a *app) snapshot() (*config.Config, bool, int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.cfg == nil {
-		return nil, a.enabled
+		return nil, a.enabled, a.gen
 	}
 	c := *a.cfg
-	return &c, a.enabled
+	return &c, a.enabled, a.gen
 }
 
-// setConn records the live connection so Disconnect can break the receive loop.
-func (a *app) setConn(c io.Closer) {
+// shutdown marks the daemon as stopping and closes any live connection. After
+// it runs, setConn refuses to adopt a connection that completed during the
+// shutdown window, which is what makes SIGTERM effective even when it lands
+// mid-dial.
+func (a *app) shutdown() {
 	a.mu.Lock()
-	a.conn = c
-	a.mu.Unlock()
-}
-
-// closeConn closes the live connection, if any. It is how both Disconnect and
-// context cancellation break a ReceiveLoop that is blocked on a read.
-func (a *app) closeConn() {
-	a.mu.Lock()
+	a.closed = true
 	conn := a.conn
 	a.conn = nil
 	a.mu.Unlock()
 	if conn != nil {
+		_ = conn.Close()
+	}
+}
+
+// setConn records the live connection so Disconnect can break the receive loop.
+// It reports false — and closes c itself — when the daemon is already shutting
+// down, so a dial that completed during shutdown is not adopted.
+func (a *app) setConn(c io.Closer) bool {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		if c != nil {
+			_ = c.Close()
+		}
+		return false
+	}
+	a.conn = c
+	a.mu.Unlock()
+	return true
+}
+
+// closeConn closes the live connection, if any. It is how both Disconnect and
+// SetConfig break a ReceiveLoop that is blocked on a read. It flags the
+// resulting read error as self-inflicted so connectLoop does not publish it as
+// a peer error.
+func (a *app) closeConn() {
+	a.mu.Lock()
+	conn := a.conn
+	a.conn = nil
+	if conn != nil {
+		a.selfClosed = true
+	}
+	a.mu.Unlock()
+	if conn != nil {
 		_ = conn.Close() // unblocks ReceiveLoop
 	}
+}
+
+// takeSelfClosed reports whether the last teardown was ours, and clears the
+// flag so the next read error is judged on its own merits.
+func (a *app) takeSelfClosed() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	self := a.selfClosed
+	a.selfClosed = false
+	return self
 }
 
 // wake nudges the connect loop without blocking.
@@ -100,7 +159,8 @@ func (a *app) waitForKick(ctx context.Context) bool {
 	}
 }
 
-// Connect starts connecting to the configured host.
+// Connect starts connecting to the configured host. It is idempotent and
+// resets the retry backoff.
 func (a *app) Connect() error {
 	a.mu.Lock()
 	if a.cfg == nil {
@@ -109,6 +169,7 @@ func (a *app) Connect() error {
 	}
 	a.enabled = true
 	a.mu.Unlock()
+	a.resetBackoff.Store(true)
 	a.wake()
 	return nil
 }
@@ -136,6 +197,12 @@ func (a *app) SetConfig(host, name string) error {
 	if host == "" {
 		return fmt.Errorf("host must not be empty")
 	}
+	// --fake is documented as side-effect-free, and runs with an empty path so
+	// an applet under development cannot overwrite the real config.toml.
+	if a.cfgPath == "" {
+		return fmt.Errorf("no config path: SetConfig is disabled in --fake mode")
+	}
+
 	a.mu.Lock()
 	if a.cfg == nil {
 		a.cfg = &config.Config{Port: 15100}
@@ -146,6 +213,9 @@ func (a *app) SetConfig(host, name string) error {
 	}
 	cfg := *a.cfg
 	a.enabled = true
+	// Bump before unlocking: an in-flight dial started under the old
+	// generation must notice that its config is stale.
+	a.gen++
 	a.mu.Unlock()
 
 	if err := config.Save(a.cfgPath, &cfg); err != nil {
@@ -154,7 +224,7 @@ func (a *app) SetConfig(host, name string) error {
 	a.store.Update(func(s *state.Snapshot) {
 		s.Host = cfg.Host
 		s.MachineName = cfg.Name
-		s.Configured = cfg.SecurityKey() != ""
+		s.Configured = cfg.Host != "" && cfg.SecurityKey() != ""
 	})
 	// Tear down any live connection to the OLD host so connectLoop redials
 	// with the new config instead of continuing to talk to the stale peer.

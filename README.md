@@ -8,7 +8,10 @@ on the Windows side — no extra software to install there.
 
 ## Status
 
-Early design. Nothing is implemented yet.
+The `mwbd` daemon is implemented (M1–M2): it speaks the MWB wire protocol,
+injects input via `uinput`, and publishes state and controls on the session
+bus. The `local.mwb` Plasma applet is not built yet, so for now the daemon is
+driven with `busctl`/`gdbus` or left to connect on its own.
 
 ## Architecture
 
@@ -36,6 +39,9 @@ D-Bus control surface and the Plasma integration.
 ## Configuration
 
 1. Create `~/.config/plasma-mwb/config.toml` with `host` and `name`.
+   `port` is optional and is the MWB **base** port (default `15100`); the
+   daemon connects on `port + 1`, so the default dials `15101`. Set the base
+   port here, not the message port.
 2. Create `~/.config/plasma-mwb/env` containing `MWB_SECURITY_KEY=<key>`,
    then `chmod 600 ~/.config/plasma-mwb/env` — systemd user services don't
    inherit your shell environment, so the key has to come from this file.

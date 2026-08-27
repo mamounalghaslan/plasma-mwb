@@ -108,6 +108,12 @@ func (c *Config) SecurityKey() string {
 }
 
 // MessagePort is the port MWB uses for the message channel.
+//
+// Port is a BASE port, not the port the daemon dials. Mouse Without Borders
+// uses two adjacent ports — the base for its handshake/discovery channel and
+// base+1 for the message channel the daemon actually connects to. With the
+// default port = 15100 the daemon dials 15101. Setting port = 15101 makes it
+// dial 15102 and loop on connection-refused.
 func (c *Config) MessagePort() int {
 	return c.Port + 1
 }

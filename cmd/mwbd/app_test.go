@@ -2,6 +2,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/state"
@@ -60,5 +62,183 @@ func TestDisconnectNilConn(t *testing.T) {
 	snap := store.Get()
 	if snap.Phase != state.Disconnected {
 		t.Errorf("Phase = %q, want %q", snap.Phase, state.Disconnected)
+	}
+}
+
+// errCloser is a stand-in for a live connection: it records that Close ran.
+type errCloser struct{ closed bool }
+
+func (c *errCloser) Close() error {
+	c.closed = true
+	return nil
+}
+
+// TestSetConnAfterShutdown locks in finding 1: once shutdown() has latched,
+// a dial that completed during the shutdown window must not be adopted. If
+// setConn stored it anyway, ReceiveLoop would block on it forever and SIGTERM
+// would escalate to SIGKILL.
+func TestSetConnAfterShutdown(t *testing.T) {
+	a := newApp("", nil, state.NewStore())
+
+	a.shutdown()
+
+	c := &errCloser{}
+	if a.setConn(c) {
+		t.Errorf("setConn() = true after shutdown(), want false")
+	}
+	if !c.closed {
+		t.Errorf("setConn() did not close the rejected connection")
+	}
+	a.mu.Lock()
+	stored := a.conn
+	a.mu.Unlock()
+	if stored != nil {
+		t.Errorf("a.conn = %v after a rejected setConn, want nil", stored)
+	}
+}
+
+// TestShutdownClosesLiveConn asserts the other half of finding 1: an
+// already-established connection is closed, which is what unblocks ReceiveLoop.
+func TestShutdownClosesLiveConn(t *testing.T) {
+	a := newApp("", nil, state.NewStore())
+
+	c := &errCloser{}
+	if !a.setConn(c) {
+		t.Fatalf("setConn() = false before shutdown, want true")
+	}
+	a.shutdown()
+	if !c.closed {
+		t.Errorf("shutdown() did not close the live connection")
+	}
+	if a.setConn(&errCloser{}) {
+		t.Errorf("setConn() = true after shutdown(), want false")
+	}
+}
+
+// TestSetConfigBumpsGeneration locks in finding 2: connectLoop compares the
+// generation it captured before dialling against the current one, so a
+// SetConfig issued mid-dial must be visible as a change. Without the bump the
+// daemon stays pinned to the old host.
+func TestSetConfigBumpsGeneration(t *testing.T) {
+	store := state.NewStore()
+	a := newApp(filepath.Join(t.TempDir(), "config.toml"), nil, store)
+
+	_, _, gen0 := a.snapshot()
+
+	if err := a.SetConfig("192.168.1.10", "linux"); err != nil {
+		t.Fatalf("SetConfig() returned error: %v", err)
+	}
+	cfg, enabled, gen1 := a.snapshot()
+	if gen1 == gen0 {
+		t.Errorf("generation unchanged after SetConfig: %d", gen1)
+	}
+	if !enabled {
+		t.Errorf("enabled = false after SetConfig, want true")
+	}
+	if cfg == nil || cfg.Host != "192.168.1.10" {
+		t.Errorf("cfg = %+v, want host 192.168.1.10", cfg)
+	}
+
+	if err := a.SetConfig("192.168.1.11", "linux"); err != nil {
+		t.Fatalf("second SetConfig() returned error: %v", err)
+	}
+	if _, _, gen2 := a.snapshot(); gen2 == gen1 {
+		t.Errorf("generation unchanged after the second SetConfig: %d", gen2)
+	}
+}
+
+// TestSetConfigWithoutPathDoesNotSave locks in finding 11: --fake runs with an
+// empty config path, and must not be able to overwrite the user's real
+// config.toml through a D-Bus SetConfig.
+func TestSetConfigWithoutPathDoesNotSave(t *testing.T) {
+	store := state.NewStore()
+	a := newApp("", nil, store)
+
+	if err := a.SetConfig("192.168.1.10", "linux"); err == nil {
+		t.Fatalf("SetConfig() with an empty cfgPath returned nil, want an error")
+	}
+
+	cfg, _, gen := a.snapshot()
+	if cfg != nil {
+		t.Errorf("cfg = %+v after a refused SetConfig, want nil", cfg)
+	}
+	if gen != 0 {
+		t.Errorf("generation = %d after a refused SetConfig, want 0", gen)
+	}
+	if snap := store.Get(); snap.Host != "" {
+		t.Errorf("Host = %q after a refused SetConfig, want empty", snap.Host)
+	}
+}
+
+// TestSetConfigWritesConfigFile asserts the happy path still persists, so the
+// finding 11 guard cannot be satisfied by simply never saving.
+func TestSetConfigWritesConfigFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	a := newApp(path, nil, state.NewStore())
+
+	if err := a.SetConfig("192.168.1.10", "linux"); err != nil {
+		t.Fatalf("SetConfig() returned error: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("config was not written to %s: %v", path, err)
+	}
+}
+
+// TestConnectRequestsBackoffReset locks in finding 10: Connect is specified as
+// "idempotent; resets backoff", and hands that request to connectLoop through
+// the resetBackoff flag.
+func TestConnectRequestsBackoffReset(t *testing.T) {
+	store := state.NewStore()
+	a := newApp(filepath.Join(t.TempDir(), "config.toml"), nil, store)
+
+	if err := a.Connect(); err == nil {
+		t.Fatalf("Connect() without a config returned nil, want an error")
+	}
+	if a.resetBackoff.Load() {
+		t.Errorf("resetBackoff set by a Connect that failed")
+	}
+
+	if err := a.SetConfig("192.168.1.10", "linux"); err != nil {
+		t.Fatalf("SetConfig() returned error: %v", err)
+	}
+	if err := a.Connect(); err != nil {
+		t.Fatalf("Connect() returned error: %v", err)
+	}
+	if !a.resetBackoff.CompareAndSwap(true, false) {
+		t.Errorf("Connect() did not request a backoff reset")
+	}
+	if a.resetBackoff.Load() {
+		t.Errorf("resetBackoff still set after connectLoop cleared it")
+	}
+}
+
+// TestSelfClosedFlag locks in finding 3: a teardown caused by our own
+// closeConn (Disconnect or SetConfig) must be distinguishable from a peer
+// error, so connectLoop does not publish "use of closed network connection"
+// as a fault. The flag is read-and-cleared, so a later genuine error surfaces.
+func TestSelfClosedFlag(t *testing.T) {
+	a := newApp(filepath.Join(t.TempDir(), "config.toml"), nil, state.NewStore())
+
+	if a.takeSelfClosed() {
+		t.Errorf("takeSelfClosed() = true on a fresh app, want false")
+	}
+
+	// No live connection: nothing was torn down, so nothing to excuse.
+	a.closeConn()
+	if a.takeSelfClosed() {
+		t.Errorf("takeSelfClosed() = true after closeConn with a nil conn")
+	}
+
+	if !a.setConn(&errCloser{}) {
+		t.Fatalf("setConn() = false, want true")
+	}
+	if err := a.SetConfig("192.168.1.10", "linux"); err != nil {
+		t.Fatalf("SetConfig() returned error: %v", err)
+	}
+	if !a.takeSelfClosed() {
+		t.Errorf("takeSelfClosed() = false after SetConfig closed a live conn")
+	}
+	if a.takeSelfClosed() {
+		t.Errorf("takeSelfClosed() did not clear the flag")
 	}
 }

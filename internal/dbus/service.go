@@ -46,6 +46,10 @@ type Service struct {
 	store   *state.Store
 	actions Actions
 	props   *prop.Properties
+	// last is the set of values already published on the bus. Export seeds it
+	// and the single mirroring goroutine is its only writer afterwards, so it
+	// needs no mutex.
+	last map[string]any
 }
 
 // New returns a Service backed by store.
@@ -83,12 +87,14 @@ func (s *Service) SetConfig(host, name string) *godbus.Error {
 // onto D-Bus properties until the store subscription is cancelled.
 func (s *Service) Export(conn *godbus.Conn) error {
 	propSpec := map[string]map[string]*prop.Prop{Interface: {}}
+	s.last = make(map[string]any)
 	for name, v := range PropsFromSnapshot(s.store.Get()) {
 		propSpec[Interface][name] = &prop.Prop{
 			Value:    v.Value(),
 			Writable: false,
 			Emit:     prop.EmitTrue,
 		}
+		s.last[name] = v.Value()
 	}
 
 	props, err := prop.Export(conn, ObjectPath, propSpec)
@@ -138,6 +144,15 @@ func (s *Service) Export(conn *godbus.Conn) error {
 		// the property table permanently behind.
 		for range ch {
 			for name, v := range PropsFromSnapshot(s.store.Get()) {
+				// SetMust emits PropertiesChanged unconditionally, one signal
+				// per property, with no change comparison of its own. Without
+				// this filter a single transition emits eight signals, seven
+				// of them for values that did not move — undoing the store's
+				// change filtering one layer down.
+				if prev, ok := s.last[name]; ok && prev == v.Value() {
+					continue
+				}
+				s.last[name] = v.Value()
 				// SetMust, not Set: Set enforces Writable and would return
 				// ErrReadOnly for every property here, silently freezing state.
 				s.props.SetMust(Interface, name, v.Value())

@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -53,17 +54,23 @@ func run() error {
 		*configPath = config.DefaultPath()
 	}
 
-	// A missing config is survivable: the applet can supply one via SetConfig.
 	var cfg *config.Config
 	if !*fake {
-		if _, statErr := os.Stat(*configPath); statErr == nil {
+		_, statErr := os.Stat(*configPath)
+		switch {
+		case statErr == nil:
 			loaded, err := config.Load(*configPath)
 			if err != nil {
 				return err
 			}
 			cfg = loaded
-		} else {
+		case errors.Is(statErr, os.ErrNotExist):
+			// Survivable: the applet can supply one via SetConfig.
 			slog.Warn("no config yet; waiting for SetConfig", "path", *configPath)
+		default:
+			// Anything else (an unreadable directory, bad permissions) is a
+			// real fault and must not masquerade as "not configured yet".
+			return fmt.Errorf("stat config %s: %w", *configPath, statErr)
 		}
 	}
 
@@ -72,7 +79,7 @@ func run() error {
 		store.Update(func(s *state.Snapshot) {
 			s.Host = cfg.Host
 			s.MachineName = cfg.Name
-			s.Configured = cfg.SecurityKey() != ""
+			s.Configured = cfg.Host != "" && cfg.SecurityKey() != ""
 		})
 	}
 
@@ -81,7 +88,14 @@ func run() error {
 		return fmt.Errorf("connect to session bus: %w", err)
 	}
 
-	a := newApp(*configPath, cfg, store)
+	// --fake is documented as "no network, no uinput"; an empty config path
+	// extends that to "no writes", so a D-Bus SetConfig from an applet under
+	// development cannot overwrite the user's real config.toml.
+	appCfgPath := *configPath
+	if *fake {
+		appCfgPath = ""
+	}
+	a := newApp(appCfgPath, cfg, store)
 	svc := mwbdbus.New(store, a)
 	if err := svc.Export(busConn); err != nil {
 		return fmt.Errorf("export D-Bus service (is mwbd already running?): %w", err)
@@ -97,21 +111,14 @@ func run() error {
 		slog.Warn("MWB_SECURITY_KEY is not set; the handshake will fail until it is")
 	}
 
-	outs, err := display.Detect()
+	targetScreen := ""
+	if cfg != nil {
+		targetScreen = cfg.TargetScreen
+	}
+	mapper, err := detectMapper(targetScreen)
 	if err != nil {
 		return fmt.Errorf("detect displays: %w", err)
 	}
-	desktop := display.Union(outs)
-	target := desktop
-	if cfg != nil && cfg.TargetScreen != "" {
-		if r, ok := display.Find(outs, cfg.TargetScreen); ok {
-			target = r
-		} else {
-			slog.Warn("target_screen not found; using the whole desktop",
-				"target_screen", cfg.TargetScreen)
-		}
-	}
-	slog.Info("desktop geometry", "desktop", desktop, "target", target)
 
 	mouse, err := input.CreateVirtualMouse("plasma-mwb-mouse")
 	if err != nil {
@@ -129,12 +136,35 @@ func run() error {
 	handler := &network.Handler{
 		Mouse:    mouse,
 		Keyboard: keyboard,
-		Mapper:   input.NewMapper(desktop, target),
+		Mapper:   mapper,
 	}
 
 	connectLoop(ctx, a, handler)
 	slog.Info("shutting down")
 	return nil
+}
+
+// detectMapper samples the current display layout and builds a coordinate
+// mapper for it. It is called once at startup and again before every connect
+// attempt, because the layout changes underfoot whenever a monitor is powered
+// off, unplugged, or brought back.
+func detectMapper(targetScreen string) (input.Mapper, error) {
+	outs, err := display.Detect()
+	if err != nil {
+		return input.Mapper{}, err
+	}
+	desktop := display.Union(outs)
+	target := desktop
+	if targetScreen != "" {
+		if r, ok := display.Find(outs, targetScreen); ok {
+			target = r
+		} else {
+			slog.Warn("target_screen not found; using the whole desktop",
+				"target_screen", targetScreen)
+		}
+	}
+	slog.Info("desktop geometry", "desktop", desktop, "target", target)
+	return input.NewMapper(desktop, target), nil
 }
 
 // probeUinput creates and destroys the virtual devices, to check permissions
@@ -162,14 +192,21 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 
 	// Without this, a ReceiveLoop blocked on a read never notices ctx
 	// cancellation, and systemctl --user stop hangs until systemd SIGKILLs
-	// the process.
+	// the process. shutdown() also latches "closed", so a dial that completes
+	// after cancellation is closed on arrival rather than adopted.
 	go func() {
 		<-ctx.Done()
-		a.closeConn()
+		a.shutdown()
 	}()
 
 	for ctx.Err() == nil {
-		cfg, enabled := a.snapshot()
+		// Connect() is specified to reset the backoff. It runs on the D-Bus
+		// goroutine, so it hands the request over through a flag.
+		if a.resetBackoff.CompareAndSwap(true, false) {
+			backoff.Reset()
+		}
+
+		cfg, enabled, gen := a.snapshot()
 		if !enabled || cfg == nil {
 			if !a.waitForKick(ctx) {
 				return
@@ -177,11 +214,29 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 			continue
 		}
 
+		// Re-sample the display layout on every attempt. Powering a monitor
+		// off or plugging one in changes the desktop union, and a stale union
+		// confines the cursor to a fraction of the remaining panel until the
+		// daemon is restarted. Writing handler.Mapper here needs no
+		// synchronisation: ReceiveLoop, the only reader, runs synchronously
+		// further down this same goroutine, so a read can never overlap this
+		// write.
+		if m, err := detectMapper(cfg.TargetScreen); err != nil {
+			// A transient kscreen-doctor failure must not kill the daemon;
+			// the previous geometry is still the best guess we have.
+			slog.Warn("display re-detect failed; keeping previous geometry", "err", err)
+		} else {
+			handler.Mapper = m
+		}
+
 		addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.MessagePort())
 		a.store.Update(func(s *state.Snapshot) {
 			s.Phase = state.Connecting
 			s.Host = cfg.Host
-			s.LastError = ""
+			// LastError is deliberately NOT cleared here. Against a peer that
+			// is switched off the loop cycles error -> connecting -> error
+			// forever, and clearing would blank the applet tooltip on every
+			// pass. It is cleared on a successful connect instead.
 		})
 		slog.Info("connecting", "addr", addr)
 
@@ -201,8 +256,20 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 			continue
 		}
 
+		// The dial can block for the full connect timeout. Disconnect,
+		// SetConfig, or shutdown may have landed meanwhile — don't adopt a
+		// connection nobody is asking for any more.
+		if _, stillEnabled, nowGen := a.snapshot(); ctx.Err() != nil || !stillEnabled || nowGen != gen {
+			_ = conn.Close()
+			continue
+		}
+		if !a.setConn(conn) {
+			// Shutdown latched between the check above and here. setConn
+			// closed conn itself; ctx.Err() ends the loop on the next pass.
+			continue
+		}
+
 		backoff.Reset()
-		a.setConn(conn)
 		a.store.Update(func(s *state.Snapshot) {
 			s.Phase = state.Connected
 			s.RemoteName = conn.RemoteName
@@ -213,7 +280,7 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 
 		loopErr := network.ReceiveLoop(conn, handler)
 		_ = conn.Close()
-		a.setConn(nil)
+		a.setConn(nil) // the daemon may be shutting down; the bool is moot here
 
 		msg := ""
 		if loopErr != nil {
@@ -224,10 +291,15 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 		if ctx.Err() != nil {
 			return // shutting down: don't publish error state on the way out
 		}
+		// Read-and-clear before the update: Store.Update holds its mutex
+		// across the callback, so the callback must not call back into app
+		// state that could block.
+		selfClosed := a.takeSelfClosed()
 		a.store.Update(func(s *state.Snapshot) {
-			if s.Phase == state.Disconnected {
-				// Disconnect() already settled the state. The read error it
-				// caused is ours, not the peer's — don't surface it.
+			if selfClosed || s.Phase == state.Disconnected {
+				// Disconnect() or SetConfig() tore the link down. The read
+				// error that caused is ours, not the peer's — don't surface
+				// "use of closed network connection" as a fault.
 				return
 			}
 			s.Phase = state.Errored
