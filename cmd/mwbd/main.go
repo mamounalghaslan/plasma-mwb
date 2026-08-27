@@ -142,6 +142,12 @@ func run() error {
 	handler.SetMapper(mapper)
 	handler.Cursor.Center()
 
+	// Publish input focus. The handler reports transitions only, so this is a
+	// property change per crossing, not per packet.
+	handler.OnFocus = func(v bool) {
+		a.store.Update(func(s *state.Snapshot) { s.HasFocus = v })
+	}
+
 	// Watch for monitors appearing or disappearing while a connection is up.
 	// connectLoop re-detects before every dial, but heartbeats now keep links
 	// alive indefinitely, so a dial may not happen for hours — long enough for

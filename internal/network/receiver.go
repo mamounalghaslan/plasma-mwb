@@ -27,6 +27,11 @@ func ReceiveLoop(conn *Conn, handler *Handler) error {
 	handler.SetPeer(conn)
 	defer handler.SetPeer(nil)
 
+	// A link that drops while this machine holds focus must not leave the
+	// indicator stuck on. The handler is reused across reconnects, so this also
+	// resets the flag that suppresses a repeat report.
+	defer handler.setFocus(false)
+
 	for {
 		pkt, err := conn.RecvPacket()
 		if err != nil {

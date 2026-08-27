@@ -60,6 +60,13 @@ type Handler struct {
 	// once before the daemon starts and never written again.
 	LocalName string
 
+	// OnFocus is called when input focus arrives or leaves, on transitions
+	// only. Optional; a nil sink just means nobody is listening. Called from
+	// ReceiveLoop's goroutine.
+	OnFocus func(bool)
+
+	hasFocus bool
+
 	logged int // raw-coordinate samples logged this process
 }
 
@@ -141,6 +148,14 @@ func (h *Handler) HandlePacket(pkt *protocol.Packet) {
 		h.handleMouse(pkt)
 	case protocol.Keyboard:
 		h.handleKeyboard(pkt)
+	case protocol.MachineSwitched:
+		// The peer announces a switch to the machine gaining control, and it
+		// arrives a few milliseconds ahead of the first input packet, so this
+		// is the earliest notice the daemon gets. Other machines' switches are
+		// not ours to act on.
+		if pkt.Des == h.localMachineID() || pkt.Des == protocol.IDAll {
+			h.setFocus(true)
+		}
 	case protocol.Hello, protocol.Awake, protocol.HandshakeAck:
 		// expected control packets — ignore silently
 	default:
@@ -152,7 +167,43 @@ func (h *Handler) HandlePacket(pkt *protocol.Packet) {
 	}
 }
 
+// localMachineID returns the ID this daemon announced, or 0 between
+// connections.
+func (h *Handler) localMachineID() uint32 {
+	if p := h.currentPeer(); p != nil {
+		return p.LocalMachineID()
+	}
+	return 0
+}
+
+// setFocus records whether this machine currently receives input, reporting
+// only transitions: the sink is a D-Bus property change, not a packet counter.
+func (h *Handler) setFocus(v bool) {
+	if h.hasFocus == v {
+		return
+	}
+	h.hasFocus = v
+	slog.Debug("input focus changed", "focus", v)
+	if h.OnFocus != nil {
+		h.OnFocus(v)
+	}
+}
+
+// focusFromInput claims focus because input arrived. Input only reaches the
+// active machine, so its arrival is proof.
+//
+// It is suppressed briefly after a hand-back. The peer keeps sending for a
+// moment after being asked to take control, and those stragglers would
+// otherwise flip the indicator straight back on.
+func (h *Handler) focusFromInput() {
+	if !h.lastSwitch.IsZero() && time.Since(h.lastSwitch) < switchThrottle {
+		return
+	}
+	h.setFocus(true)
+}
+
 func (h *Handler) handleMouse(pkt *protocol.Packet) {
+	h.focusFromInput()
 	md := pkt.Mouse
 	var err error
 	switch int(md.DwFlags) {
@@ -253,7 +304,13 @@ func (h *Handler) switchBackIfAtEdge(host uint32) {
 
 	if err := peer.SendPacket(pkt); err != nil {
 		slog.Debug("switch-back send failed; connection is going down", "err", err)
+		return
 	}
+
+	// This machine asked to give control away, so it loses focus now. There is
+	// no packet saying so: the peer announces switches only to the machine
+	// gaining control, never to the one losing it.
+	h.setFocus(false)
 }
 
 // handleMatrix folds a broadcast layout slot into the machine matrix.
@@ -297,6 +354,7 @@ func (h *Handler) switchesAt(edge input.Edge) bool {
 }
 
 func (h *Handler) handleKeyboard(pkt *protocol.Packet) {
+	h.focusFromInput()
 	kd := pkt.Keyboard
 	keyCode, ok := input.VKToKeyCode(kd.WVk)
 	if !ok {
