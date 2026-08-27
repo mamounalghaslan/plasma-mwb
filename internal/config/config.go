@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 )
@@ -71,8 +72,12 @@ func Load(path string) (*Config, error) {
 		}
 		cfg.Name = hostname
 	}
+	// Truncate to 15 bytes safely, dropping any partial rune at the end.
 	if len(cfg.Name) > 15 {
 		cfg.Name = cfg.Name[:15]
+		for !utf8.ValidString(cfg.Name) {
+			cfg.Name = cfg.Name[:len(cfg.Name)-1]
+		}
 	}
 	return &cfg, nil
 }
@@ -90,6 +95,9 @@ func Save(path string, c *Config) error {
 	defer func() { _ = f.Close() }()
 	if err := toml.NewEncoder(f).Encode(c); err != nil {
 		return fmt.Errorf("encode config: %w", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return fmt.Errorf("chmod config: %w", err)
 	}
 	return nil
 }
