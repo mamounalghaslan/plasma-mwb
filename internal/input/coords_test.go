@@ -127,3 +127,39 @@ func TestNewMapperSubstitutesDesktopForEmptyTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestScaleDeltaConvertsPixelsToAbsUnits(t *testing.T) {
+	d := display.Rect{X: 0, Y: 0, W: 1920, H: 1200}
+	m := NewMapper(d, d)
+	dx, dy := m.ScaleDelta(7, -3)
+	// 7/1920*65535 = 238.9 -> 238;  -3/1200*65535 = -163.8 -> -163
+	if dx != 238 || dy != -163 {
+		t.Errorf("ScaleDelta(7,-3) = (%d,%d), want (238,-163)", dx, dy)
+	}
+}
+
+func TestScaleDeltaOnZeroDesktopIsSafe(t *testing.T) {
+	m := NewMapper(display.Rect{}, display.Rect{})
+	if dx, dy := m.ScaleDelta(5, 5); dx != 0 || dy != 0 {
+		t.Errorf("ScaleDelta on a zero desktop = (%d,%d), want (0,0)", dx, dy)
+	}
+}
+
+func TestCursorApplyDeltaAccumulates(t *testing.T) {
+	var c Cursor
+	c.Set(1000, 2000)
+	if x, y := c.ApplyDelta(50, -100); x != 1050 || y != 1900 {
+		t.Errorf("ApplyDelta = (%d,%d), want (1050,1900)", x, y)
+	}
+	if x, y := c.Position(); x != 1050 || y != 1900 {
+		t.Errorf("Position = (%d,%d), want (1050,1900)", x, y)
+	}
+}
+
+func TestCursorClampsToAbsRange(t *testing.T) {
+	var c Cursor
+	c.Set(65500, 20)
+	if x, y := c.ApplyDelta(100, -100); x != 65535 || y != 0 {
+		t.Errorf("ApplyDelta = (%d,%d), want (65535,0)", x, y)
+	}
+}

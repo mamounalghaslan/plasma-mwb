@@ -91,3 +91,35 @@ func IsRelative(x, y int32) bool {
 func RelativeDelta(x, y int32) (int32, int32) {
 	return x - protocol.MoveMouseRelative, y - protocol.MoveMouseRelative
 }
+
+// ScaleDelta converts a pixel delta from the remote into ABS units.
+func (m Mapper) ScaleDelta(dx, dy int32) (int32, int32) {
+	if m.desktop.W <= 0 || m.desktop.H <= 0 {
+		return 0, 0
+	}
+	sx := int32(float64(dx) / float64(m.desktop.W) * absMax)
+	sy := int32(float64(dy) / float64(m.desktop.H) * absMax)
+	return sx, sy
+}
+
+// Cursor remembers the last absolute position written to the virtual mouse so
+// relative motion can be replayed as absolute positioning. The uinput device
+// stays ABS-only; libinput classifies a mixed ABS/REL pointer unpredictably.
+type Cursor struct {
+	x, y int32
+}
+
+// Set records an absolute position, clamped to the ABS range.
+func (c *Cursor) Set(x, y int32) {
+	c.x = clamp(x, 0, absMax)
+	c.y = clamp(y, 0, absMax)
+}
+
+// Position returns the last recorded position.
+func (c *Cursor) Position() (int32, int32) { return c.x, c.y }
+
+// ApplyDelta advances the cursor by an ABS-unit delta and returns the result.
+func (c *Cursor) ApplyDelta(dx, dy int32) (int32, int32) {
+	c.Set(c.x+dx, c.y+dy)
+	return c.x, c.y
+}
