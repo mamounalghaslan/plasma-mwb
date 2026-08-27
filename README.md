@@ -33,6 +33,14 @@ D-Bus control surface and the Plasma integration.
 - Go 1.25+ (to build `mwbd`)
 - A Windows machine running PowerToys Mouse Without Borders
 
+## Configuration
+
+1. Create `~/.config/plasma-mwb/config.toml` with `host` and `name`.
+2. Create `~/.config/plasma-mwb/env` containing `MWB_SECURITY_KEY=<key>`,
+   then `chmod 600 ~/.config/plasma-mwb/env` — systemd user services don't
+   inherit your shell environment, so the key has to come from this file.
+3. `make install && systemctl --user enable --now plasma-mwb`
+
 ## License
 
 MIT — see [LICENSE](LICENSE). Retains the upstream copyright for derived code.

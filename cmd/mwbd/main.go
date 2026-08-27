@@ -160,6 +160,14 @@ func probeUinput() error {
 func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 	backoff := supervisor.NewBackoff()
 
+	// Without this, a ReceiveLoop blocked on a read never notices ctx
+	// cancellation, and systemctl --user stop hangs until systemd SIGKILLs
+	// the process.
+	go func() {
+		<-ctx.Done()
+		a.closeConn()
+	}()
+
 	for ctx.Err() == nil {
 		cfg, enabled := a.snapshot()
 		if !enabled || cfg == nil {
@@ -212,11 +220,17 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 			msg = loopErr.Error()
 			slog.Error("receive loop ended", "err", loopErr)
 		}
+
+		if ctx.Err() != nil {
+			return // shutting down: don't publish error state on the way out
+		}
 		a.store.Update(func(s *state.Snapshot) {
-			// Disconnect() already set Disconnected; don't overwrite it.
-			if s.Phase != state.Disconnected {
-				s.Phase = state.Errored
+			if s.Phase == state.Disconnected {
+				// Disconnect() already settled the state. The read error it
+				// caused is ours, not the peer's — don't surface it.
+				return
 			}
+			s.Phase = state.Errored
 			s.LastError = msg
 			s.RemoteName = ""
 			s.ConnectedSince = 0

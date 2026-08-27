@@ -55,6 +55,18 @@ func (a *app) setConn(c io.Closer) {
 	a.mu.Unlock()
 }
 
+// closeConn closes the live connection, if any. It is how both Disconnect and
+// context cancellation break a ReceiveLoop that is blocked on a read.
+func (a *app) closeConn() {
+	a.mu.Lock()
+	conn := a.conn
+	a.conn = nil
+	a.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close() // unblocks ReceiveLoop
+	}
+}
+
 // wake nudges the connect loop without blocking.
 func (a *app) wake() {
 	select {
@@ -105,12 +117,9 @@ func (a *app) Connect() error {
 func (a *app) Disconnect() error {
 	a.mu.Lock()
 	a.enabled = false
-	conn := a.conn
 	a.mu.Unlock()
 
-	if conn != nil {
-		_ = conn.Close() // unblocks ReceiveLoop
-	}
+	a.closeConn()
 	a.store.Update(func(s *state.Snapshot) {
 		s.Phase = state.Disconnected
 		s.RemoteName = ""
@@ -147,6 +156,9 @@ func (a *app) SetConfig(host, name string) error {
 		s.MachineName = cfg.Name
 		s.Configured = cfg.SecurityKey() != ""
 	})
+	// Tear down any live connection to the OLD host so connectLoop redials
+	// with the new config instead of continuing to talk to the stale peer.
+	a.closeConn()
 	a.wake()
 	return nil
 }
