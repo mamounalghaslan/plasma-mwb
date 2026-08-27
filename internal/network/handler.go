@@ -4,6 +4,7 @@ package network
 import (
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/input"
 	"github.com/mamounalghaslan/plasma-mwb/internal/protocol"
@@ -38,7 +39,53 @@ type Handler struct {
 
 	Cursor input.Cursor
 
+	// peer is the connection to answer on, rewritten by ReceiveLoop as
+	// connections come and go. Guarded by mu because the daemon holds one
+	// Handler across reconnects.
+	peer PeerConn
+
+	// entryEdge is the desktop boundary the peer sits behind, learned from the
+	// absolute packet that opens every switch to us. lastSwitch throttles the
+	// switch-back request. Both are touched only from ReceiveLoop's goroutine,
+	// which is the sole caller of HandlePacket.
+	entryEdge  input.Edge
+	lastSwitch time.Time
+	lastPinned input.Edge
+
+	// matrix is the peer-broadcast machine layout, written and read only on
+	// ReceiveLoop's goroutine.
+	matrix machineMatrix
+
+	// LocalName is how this daemon appears in the peer's machine matrix. Set
+	// once before the daemon starts and never written again.
+	LocalName string
+
 	logged int // raw-coordinate samples logged this process
+}
+
+// PeerConn is the part of *Conn the handler needs in order to talk back.
+type PeerConn interface {
+	SendPacket(*protocol.Packet) error
+	LocalMachineID() uint32
+}
+
+// switchThrottle mirrors MWB's own 100ms guard in Common.SendNextMachine,
+// whose comment names this exact situation: "Move Mouse relatively mode, slow
+// machine/network, quick/busy hand". A pointer held against the edge would
+// otherwise re-request the switch on every packet.
+const switchThrottle = 100 * time.Millisecond
+
+// SetPeer records the connection to answer on. Safe to call from any goroutine.
+func (h *Handler) SetPeer(p PeerConn) {
+	h.mu.Lock()
+	h.peer = p
+	h.mu.Unlock()
+}
+
+func (h *Handler) currentPeer() PeerConn {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.peer
 }
 
 // SetMapper republishes the coordinate mapper. Safe to call from any goroutine.
@@ -77,6 +124,12 @@ func (h *Handler) move(x, y int32) error {
 	} else {
 		mx, my = m.MapAbsolute(x, y)
 		h.Cursor.Set(mx, my)
+
+		// Every switch to this machine opens with an absolute position just
+		// inside the boundary we share with the peer. That is the only hint we
+		// get about where the peer is, and it is the edge the pointer has to
+		// leave by to go back.
+		h.entryEdge = input.NearestEdge(mx, my)
 	}
 	return h.Mouse.MoveTo(mx, my)
 }
@@ -91,6 +144,10 @@ func (h *Handler) HandlePacket(pkt *protocol.Packet) {
 	case protocol.Hello, protocol.Awake, protocol.HandshakeAck:
 		// expected control packets — ignore silently
 	default:
+		if pkt.Type&protocol.Matrix == protocol.Matrix {
+			h.handleMatrix(pkt)
+			return
+		}
 		slog.Debug("unhandled packet type", "type", pkt.Type)
 	}
 }
@@ -101,6 +158,9 @@ func (h *Handler) handleMouse(pkt *protocol.Packet) {
 	switch int(md.DwFlags) {
 	case protocol.WM_MOUSEMOVE:
 		err = h.move(md.X, md.Y)
+		if err == nil && input.IsRelative(md.X, md.Y) {
+			h.switchBackIfAtEdge(pkt.Src)
+		}
 	case protocol.WM_LBUTTONDOWN:
 		if err = h.move(md.X, md.Y); err == nil {
 			err = h.Mouse.ButtonDown(input.BTN_LEFT)
@@ -140,6 +200,100 @@ func (h *Handler) handleMouse(pkt *protocol.Packet) {
 	if err != nil {
 		slog.Error("mouse input error", "err", err)
 	}
+}
+
+// switchBackIfAtEdge hands control to the peer when the pointer runs into the
+// boundary they share.
+//
+// Only relative motion needs this. When the peer sends absolute coordinates it
+// computes them itself and knows when the pointer has reached the edge, so it
+// switches without being told. With "Move mouse relatively" enabled it sends
+// nothing but deltas and cannot know where the pointer ended up — MWB pushes
+// the check onto the controlled machine, and without it the pointer is simply
+// trapped here.
+func (h *Handler) switchBackIfAtEdge(host uint32) {
+	edge := h.Cursor.PinnedEdge()
+	if edge != h.lastPinned {
+		h.lastPinned = edge
+		if edge != input.EdgeNone {
+			slog.Debug("pointer reached an edge",
+				"edge", edge, "switches", h.switchesAt(edge),
+				"layoutKnown", h.matrix.usable(), "entryEdge", h.entryEdge)
+		}
+	}
+	if edge == input.EdgeNone || !h.switchesAt(edge) {
+		return
+	}
+	peer := h.currentPeer()
+	if peer == nil {
+		return
+	}
+	if time.Since(h.lastSwitch) < switchThrottle {
+		return
+	}
+	h.lastSwitch = time.Now()
+
+	x, y := h.Cursor.Position()
+	sx, sy := h.currentMapper().SwitchPoint(edge, x, y)
+
+	// MWB's Common.SendNextMachine: the destination is the machine that has
+	// been driving us, the requested position rides in the mouse payload, and
+	// the machine to switch to goes in WheelDelta. With two machines the peer
+	// is both the host and the destination.
+	pkt := &protocol.Packet{
+		Type: protocol.NextMachine,
+		Src:  peer.LocalMachineID(),
+		Des:  host,
+	}
+	pkt.Mouse.X, pkt.Mouse.Y = sx, sy
+	pkt.Mouse.WheelDelta = int32(host)
+
+	slog.Debug("pointer hit the shared edge; handing control back",
+		"edge", edge, "to", host, "at", [2]int32{sx, sy})
+
+	if err := peer.SendPacket(pkt); err != nil {
+		slog.Debug("switch-back send failed; connection is going down", "err", err)
+	}
+}
+
+// handleMatrix folds a broadcast layout slot into the machine matrix.
+func (h *Handler) handleMatrix(pkt *protocol.Packet) {
+	if !h.matrix.update(pkt) {
+		return
+	}
+	slog.Info("machine layout received",
+		"machines", h.matrix.names, "wraps", h.matrix.circle, "oneRow", h.matrix.oneRow,
+		"self", h.LocalName,
+		"left", h.matrix.leftOf(h.LocalName), "right", h.matrix.rightOf(h.LocalName))
+}
+
+// switchesAt reports whether running into edge should hand control to another
+// machine.
+//
+// Three sources, most trustworthy first. The matrix is what MWB itself uses, so
+// it wins when the peer has sent one that names this machine — a layout this
+// daemon does not appear in cannot answer for it. Failing that, the edge the pointer
+// entered by is the edge it can leave by. Failing both, any edge switches:
+// being unable to get back to the other machine at all is a worse failure than
+// an unexpected switch, and the daemon restarting while the pointer sits on
+// this machine hits exactly that case — there is no entry packet to learn from
+// and no way to earn one without first leaving.
+func (h *Handler) switchesAt(edge input.Edge) bool {
+	if h.matrix.usable() && h.matrix.slotOf(h.LocalName) >= 0 {
+		switch edge {
+		case input.EdgeLeft:
+			return h.matrix.leftOf(h.LocalName) != ""
+		case input.EdgeRight:
+			return h.matrix.rightOf(h.LocalName) != ""
+		default:
+			// A one-row layout has no machines above or below.
+			return false
+		}
+	}
+	if h.entryEdge != input.EdgeNone {
+		return edge == h.entryEdge
+	}
+	return true
 }
 
 func (h *Handler) handleKeyboard(pkt *protocol.Packet) {

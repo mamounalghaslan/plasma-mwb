@@ -33,8 +33,15 @@ const (
 	Handshake            PackageType = 126
 	HandshakeAck         PackageType = 127
 	Matrix               PackageType = 128
-	Invalid              PackageType = 0xFF
-	Error                PackageType = 0xFE
+
+	// MatrixSwapFlag and MatrixTwoRowFlag ride on the Matrix bit and are only
+	// meaningful on the packet carrying the last slot. Swap means the layout
+	// wraps around, so the machine at one end neighbours the machine at the
+	// other; TwoRow means the machines are arranged 2x2 instead of in a line.
+	MatrixSwapFlag   PackageType = 2
+	MatrixTwoRowFlag PackageType = 4
+	Invalid          PackageType = 0xFF
+	Error            PackageType = 0xFE
 )
 
 const (

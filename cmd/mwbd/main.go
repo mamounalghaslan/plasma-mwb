@@ -135,10 +135,12 @@ func run() error {
 	slog.Info("virtual input devices created")
 
 	handler := &network.Handler{
-		Mouse:    mouse,
-		Keyboard: keyboard,
+		Mouse:     mouse,
+		Keyboard:  keyboard,
+		LocalName: cfg.Name,
 	}
 	handler.SetMapper(mapper)
+	handler.Cursor.Center()
 
 	// Watch for monitors appearing or disappearing while a connection is up.
 	// connectLoop re-detects before every dial, but heartbeats now keep links

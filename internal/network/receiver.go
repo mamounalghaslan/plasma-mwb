@@ -21,6 +21,12 @@ func ReceiveLoop(conn *Conn, handler *Handler) error {
 	defer close(stop)
 	go runHeartbeat(conn, conn.MachineID, conn.LocalName, heartbeatInterval, stop)
 
+	// The handler outlives any single connection, so point it at this one and
+	// clear it on the way out. A stale peer would send the switch-back request
+	// down a closed socket.
+	handler.SetPeer(conn)
+	defer handler.SetPeer(nil)
+
 	for {
 		pkt, err := conn.RecvPacket()
 		if err != nil {
