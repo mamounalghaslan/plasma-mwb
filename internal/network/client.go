@@ -78,11 +78,10 @@ func Connect(addr, securityKey, machineName string, timeout time.Duration) (*Con
 		return nil, fmt.Errorf("read IV block: %w", err)
 	}
 
-	// Generate a machine ID from random data
-	machineID := uint32(ranData[0])<<24 | uint32(ranData[1])<<16 | uint32(ranData[2])<<8 | uint32(ranData[3])
-	if machineID == 0 || machineID == 255 {
-		machineID = 1
-	}
+	// The machine ID must be the same on every connection: the peer routes
+	// input to the ID it last switched to, so a fresh ID per connection leaves
+	// it addressing a machine that no longer exists after any reconnect.
+	machineID := protocol.MachineIDFromName(machineName)
 
 	c := &Conn{
 		raw:       raw,
@@ -198,6 +197,11 @@ func (c *Conn) SendPacket(p *protocol.Packet) error {
 	_, err := c.enc.Write(buf)
 	return err
 }
+
+// LocalMachineID returns the ID this daemon announced to the peer. The handler
+// needs it to stamp the Src of packets it originates, such as the switch-back
+// request.
+func (c *Conn) LocalMachineID() uint32 { return c.MachineID }
 
 // RecvPacket reads, validates, and unmarshals a packet.
 func (c *Conn) RecvPacket() (*protocol.Packet, error) {
