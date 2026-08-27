@@ -119,6 +119,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("detect displays: %w", err)
 	}
+	slog.Info("desktop geometry", "mapper", mapper)
 
 	mouse, err := input.CreateVirtualMouse("plasma-mwb-mouse")
 	if err != nil {
@@ -178,7 +179,11 @@ func detectMapper(ctx context.Context, targetScreen string) (input.Mapper, error
 				"target_screen", targetScreen)
 		}
 	}
-	slog.Info("desktop geometry", "desktop", desktop, "target", target)
+	// Debug, not Info: watchDisplays calls this on a timer, so logging every
+	// sample at Info would write a line every few seconds for the life of the
+	// daemon. run() logs the initial layout once, and watchDisplays logs any
+	// change, so nothing is lost.
+	slog.Debug("desktop geometry", "desktop", desktop, "target", target)
 	return input.NewMapper(desktop, target), nil
 }
 
