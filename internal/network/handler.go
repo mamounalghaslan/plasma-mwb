@@ -26,6 +26,33 @@ type KeyboardDevice interface {
 type Handler struct {
 	Mouse    MouseDevice
 	Keyboard KeyboardDevice
+
+	Mapper input.Mapper
+	Cursor input.Cursor
+
+	logged int // raw-coordinate samples logged this process
+}
+
+// move injects pointer motion. Relative packets are replayed as absolute
+// positions so the uinput device can stay ABS-only.
+func (h *Handler) move(x, y int32) error {
+	// Sample the first few raw coordinates: this is what confirms the
+	// 0..65535 normalization assumption against a live peer.
+	if h.logged < 10 {
+		slog.Debug("raw mouse coordinates", "x", x, "y", y, "relative", input.IsRelative(x, y))
+		h.logged++
+	}
+
+	var mx, my int32
+	if input.IsRelative(x, y) {
+		dx, dy := input.RelativeDelta(x, y)
+		sx, sy := h.Mapper.ScaleDelta(dx, dy)
+		mx, my = h.Cursor.ApplyDelta(sx, sy)
+	} else {
+		mx, my = h.Mapper.MapAbsolute(x, y)
+		h.Cursor.Set(mx, my)
+	}
+	return h.Mouse.MoveTo(mx, my)
 }
 
 // HandlePacket dispatches a packet to the appropriate handler.
@@ -47,29 +74,29 @@ func (h *Handler) handleMouse(pkt *protocol.Packet) {
 	var err error
 	switch int(md.DwFlags) {
 	case protocol.WM_MOUSEMOVE:
-		err = h.Mouse.MoveTo(md.X, md.Y)
+		err = h.move(md.X, md.Y)
 	case protocol.WM_LBUTTONDOWN:
-		if err = h.Mouse.MoveTo(md.X, md.Y); err == nil {
+		if err = h.move(md.X, md.Y); err == nil {
 			err = h.Mouse.ButtonDown(input.BTN_LEFT)
 		}
 	case protocol.WM_LBUTTONUP:
-		if err = h.Mouse.MoveTo(md.X, md.Y); err == nil {
+		if err = h.move(md.X, md.Y); err == nil {
 			err = h.Mouse.ButtonUp(input.BTN_LEFT)
 		}
 	case protocol.WM_RBUTTONDOWN:
-		if err = h.Mouse.MoveTo(md.X, md.Y); err == nil {
+		if err = h.move(md.X, md.Y); err == nil {
 			err = h.Mouse.ButtonDown(input.BTN_RIGHT)
 		}
 	case protocol.WM_RBUTTONUP:
-		if err = h.Mouse.MoveTo(md.X, md.Y); err == nil {
+		if err = h.move(md.X, md.Y); err == nil {
 			err = h.Mouse.ButtonUp(input.BTN_RIGHT)
 		}
 	case protocol.WM_MBUTTONDOWN:
-		if err = h.Mouse.MoveTo(md.X, md.Y); err == nil {
+		if err = h.move(md.X, md.Y); err == nil {
 			err = h.Mouse.ButtonDown(input.BTN_MIDDLE)
 		}
 	case protocol.WM_MBUTTONUP:
-		if err = h.Mouse.MoveTo(md.X, md.Y); err == nil {
+		if err = h.move(md.X, md.Y); err == nil {
 			err = h.Mouse.ButtonUp(input.BTN_MIDDLE)
 		}
 	case protocol.WM_MOUSEWHEEL:

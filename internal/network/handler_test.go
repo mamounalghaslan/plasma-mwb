@@ -4,6 +4,7 @@ package network
 import (
 	"testing"
 
+	"github.com/mamounalghaslan/plasma-mwb/internal/display"
 	"github.com/mamounalghaslan/plasma-mwb/internal/input"
 	"github.com/mamounalghaslan/plasma-mwb/internal/protocol"
 )
@@ -142,5 +143,63 @@ func TestHandleMiddleButton(t *testing.T) {
 	h.HandlePacket(pkt)
 	if len(mock.ButtonDowns) != 1 || mock.ButtonDowns[0] != input.BTN_MIDDLE {
 		t.Errorf("expected BTN_MIDDLE down, got %v", mock.ButtonDowns)
+	}
+}
+
+type fakeMouse struct {
+	moves [][2]int32
+}
+
+func (f *fakeMouse) MoveTo(x, y int32) error {
+	f.moves = append(f.moves, [2]int32{x, y})
+	return nil
+}
+func (f *fakeMouse) ButtonDown(b uint16) error { return nil }
+func (f *fakeMouse) ButtonUp(b uint16) error   { return nil }
+func (f *fakeMouse) Wheel(d int32) error       { return nil }
+
+func TestHandleMouseMapsAbsoluteCoordinates(t *testing.T) {
+	fm := &fakeMouse{}
+	desktop := display.Rect{X: 0, Y: 0, W: 5120, H: 2640}
+	target := display.Rect{X: 0, Y: 0, W: 5120, H: 1440}
+	h := &Handler{Mouse: fm, Mapper: input.NewMapper(desktop, target)}
+
+	pkt := &protocol.Packet{Type: protocol.Mouse}
+	pkt.Mouse.X = 65535
+	pkt.Mouse.Y = 65535
+	pkt.Mouse.DwFlags = protocol.WM_MOUSEMOVE
+	h.HandlePacket(pkt)
+
+	if len(fm.moves) != 1 {
+		t.Fatalf("got %d moves, want 1", len(fm.moves))
+	}
+	if got := fm.moves[0]; got[0] != 65535 || got[1] != 35746 {
+		t.Errorf("MoveTo = %v, want [65535 35746]", got)
+	}
+}
+
+func TestHandleMouseReplaysRelativeMotionAsAbsolute(t *testing.T) {
+	fm := &fakeMouse{}
+	d := display.Rect{X: 0, Y: 0, W: 1920, H: 1200}
+	h := &Handler{Mouse: fm, Mapper: input.NewMapper(d, d)}
+
+	// An absolute move first, so the cursor has a known origin.
+	abs := &protocol.Packet{Type: protocol.Mouse}
+	abs.Mouse.X, abs.Mouse.Y = 32768, 32768
+	abs.Mouse.DwFlags = protocol.WM_MOUSEMOVE
+	h.HandlePacket(abs)
+
+	rel := &protocol.Packet{Type: protocol.Mouse}
+	rel.Mouse.X = protocol.MoveMouseRelative + 7
+	rel.Mouse.Y = protocol.MoveMouseRelative - 3
+	rel.Mouse.DwFlags = protocol.WM_MOUSEMOVE
+	h.HandlePacket(rel)
+
+	if len(fm.moves) != 2 {
+		t.Fatalf("got %d moves, want 2", len(fm.moves))
+	}
+	// +7px -> +238 ABS units; -3px -> -163 ABS units, from (32768,32768).
+	if got := fm.moves[1]; got[0] != 33006 || got[1] != 32605 {
+		t.Errorf("relative move = %v, want [33006 32605]", got)
 	}
 }
