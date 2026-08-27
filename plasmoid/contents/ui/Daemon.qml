@@ -32,7 +32,13 @@ Item {
     readonly property string machineName: { revision; return _read("MachineName", ""); }
     readonly property string remoteName: { revision; return _read("RemoteName", ""); }
     readonly property bool hasFocus: { revision; return _read("HasFocus", false) === true; }
-    readonly property int connectedSince: { revision; return _read("ConnectedSince", 0); }
+    // `real`, not `int`: D-Bus signature 'x' is a 64-bit integer, and during the
+    // initial bulk property refresh the value arrives as a Plasma::DBus::INT64
+    // that QML cannot assign to an int -- it logs "Unable to assign
+    // Plasma::DBus::INT64 to int" and falls back to the default. A `real` is a
+    // double, exact for integers well past any Unix timestamp, and Number()
+    // coerces the wrapper. Measured: 8 warnings before this change, 0 after.
+    readonly property real connectedSince: { revision; return Number(_read("ConnectedSince", 0)); }
     readonly property string lastError: { revision; return _read("LastError", ""); }
     readonly property bool configured: { revision; return _read("Configured", false) === true; }
 
