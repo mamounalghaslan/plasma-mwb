@@ -1,11 +1,23 @@
 package input
 
 import (
+	"math"
+
 	"github.com/mamounalghaslan/plasma-mwb/internal/display"
 	"github.com/mamounalghaslan/plasma-mwb/internal/protocol"
 )
 
 const absMax = 65535
+
+// maxRelativeDelta bounds how far a single relative packet may move the
+// cursor. It disambiguates the two encodings: absolute coordinates occupy
+// 0..absMax, while relative ones cluster around protocol.MoveMouseRelative.
+// 20000 leaves a 14465-unit gap above absMax, and no real single-packet
+// mouse move approaches 20000 pixels.
+//
+// Provisional: the exact wire semantics are unconfirmed against a live
+// PowerToys peer. Task 11 Step 3 verifies this against real traffic.
+const maxRelativeDelta = 20000
 
 // Mapper converts MWB's normalized coordinates into uinput ABS values.
 //
@@ -36,6 +48,14 @@ func clamp(v, lo, hi int32) int32 {
 	return v
 }
 
+func inRelativeBand(v int32) bool {
+	d := v - protocol.MoveMouseRelative
+	if d < 0 {
+		d = -d
+	}
+	return d <= maxRelativeDelta
+}
+
 // MapAbsolute converts a normalized remote coordinate into a local ABS value.
 func (m Mapper) MapAbsolute(x, y int32) (int32, int32) {
 	x = clamp(x, 0, absMax)
@@ -51,15 +71,20 @@ func (m Mapper) MapAbsolute(x, y int32) (int32, int32) {
 	localY := float64(m.target.Y-m.desktop.Y) +
 		(float64(y)/absMax)*float64(m.target.H)
 
-	outX := int32((localX / float64(m.desktop.W)) * absMax)
-	outY := int32((localY / float64(m.desktop.H)) * absMax)
+	outX := int32(math.Round((localX / float64(m.desktop.W)) * absMax))
+	outY := int32(math.Round((localY / float64(m.desktop.H)) * absMax))
 
 	return clamp(outX, 0, absMax), clamp(outY, 0, absMax)
 }
 
 // IsRelative reports whether a coordinate pair encodes relative motion.
+// A pair is relative when both axes sit in the band around the relative
+// offset, or when either axis exceeds absMax and so cannot be absolute.
 func IsRelative(x, y int32) bool {
-	return x >= protocol.MoveMouseRelative || y >= protocol.MoveMouseRelative
+	if inRelativeBand(x) && inRelativeBand(y) {
+		return true
+	}
+	return x > absMax || y > absMax
 }
 
 // RelativeDelta extracts the signed delta from a relative coordinate pair.

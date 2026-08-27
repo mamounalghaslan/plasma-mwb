@@ -66,4 +66,64 @@ func TestRelativeDetectionAndDelta(t *testing.T) {
 	if dx != 5 || dy != -10 {
 		t.Errorf("RelativeDelta = (%d,%d), want (5,-10)", dx, dy)
 	}
+
+	// Both deltas negative: an ordinary up-left diagonal move.
+	if !IsRelative(99995, 99990) {
+		t.Error("a pair with both deltas negative must be relative")
+	}
+	if dx, dy := RelativeDelta(99995, 99990); dx != -5 || dy != -10 {
+		t.Errorf("RelativeDelta(99995,99990) = (%d,%d), want (-5,-10)", dx, dy)
+	}
+	// A large single-axis delta still exceeds absMax and must be relative.
+	if !IsRelative(125000, 100000) {
+		t.Error("a value above absMax cannot be absolute")
+	}
+	// Absolute extremes must never be read as relative.
+	if IsRelative(65535, 65535) {
+		t.Error("the maximum absolute coordinate must not be relative")
+	}
+	if IsRelative(0, 0) {
+		t.Error("the origin must not be relative")
+	}
+}
+
+func TestMapAbsoluteIntoOffsetTarget(t *testing.T) {
+	// Ultrawide on top, internal panel below it.
+	desktop := display.Rect{X: 0, Y: 0, W: 5120, H: 2640}
+	target := display.Rect{X: 0, Y: 1440, W: 1920, H: 1200}
+	m := NewMapper(desktop, target)
+
+	// The remote's top-left must land at the target's top-left, which is
+	// 1440/2640 of the way down the desktop.
+	gx, gy := m.MapAbsolute(0, 0)
+	if gx != 0 {
+		t.Errorf("top-left x = %d, want 0", gx)
+	}
+	if gy != 35746 {
+		t.Errorf("top-left y = %d, want 35746", gy)
+	}
+
+	// The remote's bottom-right must land at the target's bottom-right.
+	gx, gy = m.MapAbsolute(65535, 65535)
+	if gy != 65535 {
+		t.Errorf("bottom-right y = %d, want 65535", gy)
+	}
+	// Expected gx: target is 1920 pixels wide in a 5120-pixel desktop,
+	// so max maps to (1920/5120)*65535 = 24576.3... ≈ 24576.
+	if want := int32(24576); gx != want {
+		t.Errorf("bottom-right x = %d, want %d; a 1920-wide target inside a 5120-wide desktop must not reach the desktop edge", gx, want)
+	}
+}
+
+func TestNewMapperSubstitutesDesktopForEmptyTarget(t *testing.T) {
+	d := display.Rect{X: 0, Y: 0, W: 1920, H: 1200}
+	for name, target := range map[string]display.Rect{
+		"zero":     {},
+		"negative": {X: 0, Y: 0, W: -100, H: -100},
+	} {
+		m := NewMapper(d, target)
+		if gx, gy := m.MapAbsolute(65535, 65535); gx != 65535 || gy != 65535 {
+			t.Errorf("%s target: MapAbsolute(max) = (%d,%d), want (65535,65535)", name, gx, gy)
+		}
+	}
 }
