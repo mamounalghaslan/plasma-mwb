@@ -99,6 +99,29 @@ func (a *app) setConn(c io.Closer) bool {
 	return true
 }
 
+// adopt records c as the live connection, but only if the daemon still wants
+// it: not shutting down, still enabled, and the config generation unchanged
+// since the dial began. It reports false — and closes c itself — otherwise.
+//
+// All three checks happen under the same lock that Disconnect, SetConfig and
+// shutdown take. Testing them separately before calling setConn would leave a
+// window in which a Disconnect sees a.conn still nil (so it closes nothing) and
+// the loop then adopts the connection regardless, leaving the daemon injecting
+// remote input after the user asked it to stop.
+func (a *app) adopt(c io.Closer, gen int) bool {
+	a.mu.Lock()
+	if a.closed || !a.enabled || a.gen != gen {
+		a.mu.Unlock()
+		if c != nil {
+			_ = c.Close()
+		}
+		return false
+	}
+	a.conn = c
+	a.mu.Unlock()
+	return true
+}
+
 // closeConn closes the live connection, if any. It is how both Disconnect and
 // SetConfig break a ReceiveLoop that is blocked on a read. It flags the
 // resulting read error as self-inflicted so connectLoop does not publish it as

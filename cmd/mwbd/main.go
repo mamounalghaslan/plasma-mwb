@@ -260,14 +260,13 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 
 		// The dial can block for the full connect timeout. Disconnect,
 		// SetConfig, or shutdown may have landed meanwhile — don't adopt a
-		// connection nobody is asking for any more.
-		if _, stillEnabled, nowGen := a.snapshot(); ctx.Err() != nil || !stillEnabled || nowGen != gen {
-			_ = conn.Close()
-			continue
-		}
-		if !a.setConn(conn) {
-			// Shutdown latched between the check above and here. setConn
-			// closed conn itself; ctx.Err() ends the loop on the next pass.
+		// connection nobody is asking for any more. adopt re-checks all three
+		// under the lock those take, so the decision and the hand-off cannot be
+		// split by a racing Disconnect.
+		if !a.adopt(conn, gen) {
+			// adopt closed conn itself. If the cause was shutdown, ctx.Err()
+			// ends the loop on the next pass; if it was Disconnect, the loop
+			// parks in waitForKick; if SetConfig, it redials the new host.
 			continue
 		}
 
@@ -298,6 +297,12 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 		// state that could block.
 		selfClosed := a.takeSelfClosed()
 		a.store.Update(func(s *state.Snapshot) {
+			// The link is down whatever tore it down, so input is certainly
+			// not here any more. Clear this before the guard below: SetConfig
+			// takes that early return without having cleared it itself, which
+			// would leave the applet showing "input is here" while the daemon
+			// is redialling.
+			s.HasFocus = false
 			if selfClosed || s.Phase == state.Disconnected {
 				// Disconnect() or SetConfig() tore the link down. The read
 				// error that caused is ours, not the peer's — don't surface

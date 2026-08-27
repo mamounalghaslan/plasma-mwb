@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/mamounalghaslan/plasma-mwb/internal/config"
 	"github.com/mamounalghaslan/plasma-mwb/internal/state"
 )
 
@@ -240,5 +241,81 @@ func TestSelfClosedFlag(t *testing.T) {
 	}
 	if a.takeSelfClosed() {
 		t.Errorf("takeSelfClosed() did not clear the flag")
+	}
+}
+
+// TestAdoptRejectsAfterDisconnect covers the window between connectLoop
+// deciding to keep a freshly dialled connection and actually recording it.
+// Disconnect landing there finds a.conn still nil, so it closes nothing; if
+// adoption only re-checked the shutdown latch, the loop would go on to inject
+// remote input after the user asked it to stop.
+func TestAdoptRejectsAfterDisconnect(t *testing.T) {
+	a := newApp("", &config.Config{Host: "10.0.0.1", Port: 15100}, state.NewStore())
+
+	_, enabled, gen := a.snapshot()
+	if !enabled {
+		t.Fatalf("newApp with a config should start enabled")
+	}
+
+	// Disconnect runs while the dial is in flight: a.conn is still nil.
+	if err := a.Disconnect(); err != nil {
+		t.Fatalf("Disconnect() returned error: %v", err)
+	}
+
+	c := &errCloser{}
+	if a.adopt(c, gen) {
+		t.Errorf("adopt() = true after Disconnect(), want false")
+	}
+	if !c.closed {
+		t.Errorf("adopt() did not close the rejected connection")
+	}
+	a.mu.Lock()
+	stored := a.conn
+	a.mu.Unlock()
+	if stored != nil {
+		t.Errorf("a.conn = %v after a rejected adopt, want nil", stored)
+	}
+}
+
+// TestAdoptRejectsStaleGeneration asserts the same gate closes on a SetConfig
+// that retargets the daemon mid-dial, so the connection to the old host is
+// dropped rather than used.
+func TestAdoptRejectsStaleGeneration(t *testing.T) {
+	dir := t.TempDir()
+	a := newApp(filepath.Join(dir, "config.toml"),
+		&config.Config{Host: "10.0.0.1", Port: 15100}, state.NewStore())
+
+	_, _, gen := a.snapshot()
+	if err := a.SetConfig("10.0.0.2", "linux"); err != nil {
+		t.Fatalf("SetConfig() returned error: %v", err)
+	}
+
+	c := &errCloser{}
+	if a.adopt(c, gen) {
+		t.Errorf("adopt() = true with a stale generation, want false")
+	}
+	if !c.closed {
+		t.Errorf("adopt() did not close the stale connection")
+	}
+}
+
+// TestAdoptAcceptsWhenNothingChanged is the control: with no Disconnect,
+// SetConfig or shutdown in between, the connection is adopted normally.
+func TestAdoptAcceptsWhenNothingChanged(t *testing.T) {
+	a := newApp("", &config.Config{Host: "10.0.0.1", Port: 15100}, state.NewStore())
+
+	_, _, gen := a.snapshot()
+	c := &errCloser{}
+	if !a.adopt(c, gen) {
+		t.Fatalf("adopt() = false with nothing changed, want true")
+	}
+	if c.closed {
+		t.Errorf("adopt() closed a connection it accepted")
+	}
+	a.mu.Lock()
+	stored := a.conn
+	a.mu.Unlock()
+	if stored != c {
+		t.Errorf("a.conn = %v, want the adopted connection", stored)
 	}
 }
