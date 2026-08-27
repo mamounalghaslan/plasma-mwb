@@ -28,3 +28,6 @@ checkpoint-*
 # --- Local secrets: the MWB security key must never be committed ---
 config.toml
 *.local.toml
+
+# --- SDD scratch workspace ---
+.superpowers/
