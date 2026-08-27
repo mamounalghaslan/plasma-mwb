@@ -115,7 +115,7 @@ func run() error {
 	if cfg != nil {
 		targetScreen = cfg.TargetScreen
 	}
-	mapper, err := detectMapper(targetScreen)
+	mapper, err := detectMapper(ctx, targetScreen)
 	if err != nil {
 		return fmt.Errorf("detect displays: %w", err)
 	}
@@ -148,8 +148,10 @@ func run() error {
 // mapper for it. It is called once at startup and again before every connect
 // attempt, because the layout changes underfoot whenever a monitor is powered
 // off, unplugged, or brought back.
-func detectMapper(targetScreen string) (input.Mapper, error) {
-	outs, err := display.Detect()
+func detectMapper(ctx context.Context, targetScreen string) (input.Mapper, error) {
+	detectCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	outs, err := display.DetectContext(detectCtx)
 	if err != nil {
 		return input.Mapper{}, err
 	}
@@ -221,7 +223,7 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 		// synchronisation: ReceiveLoop, the only reader, runs synchronously
 		// further down this same goroutine, so a read can never overlap this
 		// write.
-		if m, err := detectMapper(cfg.TargetScreen); err != nil {
+		if m, err := detectMapper(ctx, cfg.TargetScreen); err != nil {
 			// A transient kscreen-doctor failure must not kill the daemon;
 			// the previous geometry is still the best guess we have.
 			slog.Warn("display re-detect failed; keeping previous geometry", "err", err)

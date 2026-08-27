@@ -3,11 +3,13 @@ package display
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"os/exec"
+	"time"
 )
 
 // Rect is a logical-pixel rectangle on the virtual desktop.
@@ -112,10 +114,19 @@ func Find(outs []Output, name string) (Rect, bool) {
 	return Rect{}, false
 }
 
-// Detect runs kscreen-doctor and returns the enabled outputs.
-func Detect() ([]Output, error) {
-	out, err := exec.Command("kscreen-doctor", "-j").Output()
+// detectTimeout bounds the kscreen-doctor subprocess. It runs on every connect
+// attempt, so a hung invocation would otherwise wedge the connect loop and
+// make the daemon unkillable by SIGTERM.
+const detectTimeout = 5 * time.Second
+
+// DetectContext runs kscreen-doctor and parses the current outputs, aborting
+// if ctx is cancelled.
+func DetectContext(ctx context.Context) ([]Output, error) {
+	out, err := exec.CommandContext(ctx, "kscreen-doctor", "-j").Output()
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("run kscreen-doctor: %w: %s", ctx.Err(), err)
+		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
 			return nil, fmt.Errorf("run kscreen-doctor: %w: %s", err, bytes.TrimSpace(ee.Stderr))
@@ -130,4 +141,11 @@ func Detect() ([]Output, error) {
 		return nil, fmt.Errorf("no enabled outputs")
 	}
 	return outs, nil
+}
+
+// Detect runs DetectContext with a default timeout.
+func Detect() ([]Output, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), detectTimeout)
+	defer cancel()
+	return DetectContext(ctx)
 }

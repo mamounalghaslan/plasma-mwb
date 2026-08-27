@@ -1,6 +1,10 @@
 package display
 
-import "testing"
+import (
+	"context"
+	"testing"
+	"time"
+)
 
 const twoOutputs = `{"outputs":[
  {"name":"eDP-1","enabled":true,"pos":{"x":0,"y":1440},
@@ -76,5 +80,26 @@ func TestParseOutputsRoundsFractionalScale(t *testing.T) {
 	want := Output{Name: "DP-1", Rect: Rect{X: 0, Y: 0, W: 1707, H: 960}}
 	if len(got) != 1 || got[0] != want {
 		t.Errorf("ParseOutputs = %+v, want [%+v]", got, want)
+	}
+}
+
+func TestDetectContextReturnsPromptlyWhenAlreadyCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // cancel before the subprocess is ever started
+
+	done := make(chan struct{})
+	var err error
+	go func() {
+		_, err = DetectContext(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		if err == nil {
+			t.Fatal("DetectContext with an already-cancelled context returned no error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("DetectContext did not return promptly for an already-cancelled context")
 	}
 }
