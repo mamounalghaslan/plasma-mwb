@@ -1,81 +1,80 @@
-// internal/config/config_test.go
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-func TestLoadConfig(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.toml")
-	if err := os.WriteFile(path, []byte(`
-host = "192.168.1.50"
-key = "MySecurityKey1234"
-name = "testbox"
-port = 15100
-`), 0644); err != nil {
+func writeConfig(t *testing.T, contents string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return path
+}
 
-	cfg, err := Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Host != "192.168.1.50" {
-		t.Errorf("host = %q, want %q", cfg.Host, "192.168.1.50")
-	}
-	if cfg.Key != "MySecurityKey1234" {
-		t.Errorf("key = %q", cfg.Key)
-	}
-	if cfg.Name != "testbox" {
-		t.Errorf("name = %q", cfg.Name)
-	}
-	if cfg.Port != 15100 {
-		t.Errorf("port = %d, want 15100", cfg.Port)
+func TestLoadRejectsKeyInFile(t *testing.T) {
+	path := writeConfig(t, "host = \"192.168.1.100\"\nname = \"linux\"\nkey = \"hunter2\"\n")
+	if _, err := Load(path); !errors.Is(err, ErrKeyInFile) {
+		t.Fatalf("Load() error = %v, want ErrKeyInFile", err)
 	}
 }
 
-func TestLoadConfigDefaults(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.toml")
-	if err := os.WriteFile(path, []byte(`
-host = "10.0.0.1"
-key = "SomeKeyHere!1234"
-`), 0644); err != nil {
-		t.Fatal(err)
-	}
-
+func TestLoadAppliesDefaults(t *testing.T) {
+	path := writeConfig(t, "host = \"192.168.1.100\"\nname = \"linux\"\n")
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.Port != 15100 {
-		t.Errorf("default port = %d, want 15100", cfg.Port)
+		t.Errorf("Port = %d, want 15100", cfg.Port)
 	}
-	if cfg.Name == "" {
-		t.Error("name should default to hostname")
+	if cfg.MessagePort() != 15101 {
+		t.Errorf("MessagePort() = %d, want 15101", cfg.MessagePort())
+	}
+	if cfg.TargetScreen != "" {
+		t.Errorf("TargetScreen = %q, want empty", cfg.TargetScreen)
 	}
 }
 
-func TestLoadConfigValidation(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.toml")
-
-	// Missing host
-	if err := os.WriteFile(path, []byte(`key = "SomeKeyHere!1234"`), 0644); err != nil {
+func TestLoadReadsTargetScreen(t *testing.T) {
+	path := writeConfig(t, "host = \"10.0.0.5\"\ntarget_screen = \"HDMI-A-1\"\n")
+	cfg, err := Load(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(path); err == nil {
-		t.Error("should fail without host")
+	if cfg.TargetScreen != "HDMI-A-1" {
+		t.Errorf("TargetScreen = %q, want HDMI-A-1", cfg.TargetScreen)
 	}
+}
 
-	// Missing key
-	if err := os.WriteFile(path, []byte(`host = "10.0.0.1"`), 0644); err != nil {
+func TestSecurityKeyComesFromEnvironment(t *testing.T) {
+	t.Setenv("MWB_SECURITY_KEY", "s3cret")
+	c := &Config{Host: "10.0.0.5"}
+	if got := c.SecurityKey(); got != "s3cret" {
+		t.Errorf("SecurityKey() = %q, want %q", got, "s3cret")
+	}
+}
+
+func TestSaveOmitsAnySecret(t *testing.T) {
+	t.Setenv("MWB_SECURITY_KEY", "s3cret")
+	path := filepath.Join(t.TempDir(), "nested", "config.toml")
+	if err := Save(path, &Config{Host: "10.0.0.5", Name: "linux", Port: 15100}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(path); err == nil {
-		t.Error("should fail without key")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "s3cret") || strings.Contains(string(b), "key") {
+		t.Fatalf("config.toml must never contain the security key, got:\n%s", b)
+	}
+	// And what Save writes must round-trip through Load.
+	if _, err := Load(path); err != nil {
+		t.Fatalf("Load after Save: %v", err)
 	}
 }

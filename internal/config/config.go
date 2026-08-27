@@ -2,29 +2,64 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/BurntSushi/toml"
 )
 
+// ErrKeyInFile reports a security key found in config.toml, which is never
+// allowed: the key belongs in the environment (and in KWallet from M5).
+var ErrKeyInFile = errors.New("config.toml contains a `key` field: the security key must come from MWB_SECURITY_KEY")
+
+// Config is the on-disk configuration. It never holds the security key.
 type Config struct {
-	Host string `toml:"host"`
-	Key  string `toml:"key"`
-	Name string `toml:"name"`
-	Port int    `toml:"port"`
+	Host         string `toml:"host"`
+	Name         string `toml:"name"`
+	Port         int    `toml:"port"`
+	TargetScreen string `toml:"target_screen"`
 }
 
+// fileConfig mirrors Config plus the forbidden key field, so a stale key is
+// reported rather than silently ignored.
+type fileConfig struct {
+	Host         string `toml:"host"`
+	Name         string `toml:"name"`
+	Port         int    `toml:"port"`
+	TargetScreen string `toml:"target_screen"`
+	Key          string `toml:"key"`
+}
+
+// DefaultPath returns ~/.config/plasma-mwb/config.toml.
+func DefaultPath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(dir, "plasma-mwb", "config.toml")
+}
+
+// Load reads and validates the configuration at path.
 func Load(path string) (*Config, error) {
-	var cfg Config
-	if _, err := toml.DecodeFile(path, &cfg); err != nil {
+	var fc fileConfig
+	if _, err := toml.DecodeFile(path, &fc); err != nil {
 		return nil, fmt.Errorf("decode config: %w", err)
+	}
+	if fc.Key != "" {
+		return nil, ErrKeyInFile
+	}
+
+	cfg := Config{
+		Host:         fc.Host,
+		Name:         fc.Name,
+		Port:         fc.Port,
+		TargetScreen: fc.TargetScreen,
 	}
 	if cfg.Host == "" {
 		return nil, fmt.Errorf("config: host is required")
-	}
-	if cfg.Key == "" {
-		return nil, fmt.Errorf("config: key is required")
 	}
 	if cfg.Port == 0 {
 		cfg.Port = 15100
@@ -42,6 +77,29 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
+// Save writes the configuration, creating the directory if needed. It never
+// writes the security key, which lives only in the environment.
+func Save(path string, c *Config) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create config dir: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open config: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := toml.NewEncoder(f).Encode(c); err != nil {
+		return fmt.Errorf("encode config: %w", err)
+	}
+	return nil
+}
+
+// SecurityKey returns the MWB security key from the environment.
+func (c *Config) SecurityKey() string {
+	return os.Getenv("MWB_SECURITY_KEY")
+}
+
+// MessagePort is the port MWB uses for the message channel.
 func (c *Config) MessagePort() int {
 	return c.Port + 1
 }

@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -28,15 +27,20 @@ func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
 
 	if *configPath == "" {
-		home, _ := os.UserHomeDir()
-		*configPath = filepath.Join(home, ".config", "mwb", "config.toml")
+		*configPath = config.DefaultPath()
 	}
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		fmt.Fprintf(os.Stderr, "\nCreate config at %s with:\n\n", *configPath)
-		fmt.Fprintf(os.Stderr, "  host = \"192.168.1.100\"\n  key = \"YourSecurityKey\"\n  name = \"linux\"\n\n")
+		fmt.Fprintf(os.Stderr, "  host = \"192.168.1.100\"\n  name = \"linux\"\n\n")
+		fmt.Fprintf(os.Stderr, "Set the security key in the environment: export MWB_SECURITY_KEY=\"YourSecurityKey\"\n\n")
+		os.Exit(1)
+	}
+
+	if cfg.SecurityKey() == "" {
+		fmt.Fprintln(os.Stderr, "error: MWB_SECURITY_KEY is not set")
 		os.Exit(1)
 	}
 
@@ -76,7 +80,7 @@ func main() {
 			addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.MessagePort())
 			slog.Info("connecting", "addr", addr)
 
-			conn, err := network.Connect(addr, cfg.Key, cfg.Name, 10*time.Second)
+			conn, err := network.Connect(addr, cfg.SecurityKey(), cfg.Name, 10*time.Second)
 			if err != nil {
 				slog.Error("connection failed", "err", err, "retry_in", backoff)
 				time.Sleep(backoff)
