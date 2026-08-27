@@ -62,3 +62,19 @@ func TestFindByName(t *testing.T) {
 		t.Error("disabled outputs must not be findable")
 	}
 }
+
+func TestParseOutputsRoundsFractionalScale(t *testing.T) {
+	// 2560/1.5 = 1706.67 -> 1707 rounded, 1706 truncated.
+	const fractional = `{"outputs":[
+	 {"name":"DP-1","enabled":true,"pos":{"x":0,"y":0},
+	  "size":{"width":2560,"height":1440},"scale":1.5}]}`
+
+	got, err := ParseOutputs([]byte(fractional))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Output{Name: "DP-1", Rect: Rect{X: 0, Y: 0, W: 1707, H: 960}}
+	if len(got) != 1 || got[0] != want {
+		t.Errorf("ParseOutputs = %+v, want [%+v]", got, want)
+	}
+}

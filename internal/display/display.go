@@ -2,8 +2,11 @@
 package display
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"os/exec"
 )
 
@@ -63,8 +66,10 @@ func ParseOutputs(jsonData []byte) ([]Output, error) {
 			Rect: Rect{
 				X: o.Pos.X,
 				Y: o.Pos.Y,
-				W: int(float64(o.Size.Width) / scale),
-				H: int(float64(o.Size.Height) / scale),
+				// Round (not truncate) to handle fractional scaling correctly.
+				// Truncation loses a pixel at the desktop edge under 125%, 150%, 175% scale.
+				W: int(math.Round(float64(o.Size.Width) / scale)),
+				H: int(math.Round(float64(o.Size.Height) / scale)),
 			},
 		})
 	}
@@ -111,6 +116,10 @@ func Find(outs []Output, name string) (Rect, bool) {
 func Detect() ([]Output, error) {
 	out, err := exec.Command("kscreen-doctor", "-j").Output()
 	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
+			return nil, fmt.Errorf("run kscreen-doctor: %w: %s", err, bytes.TrimSpace(ee.Stderr))
+		}
 		return nil, fmt.Errorf("run kscreen-doctor: %w", err)
 	}
 	outs, err := ParseOutputs(out)
