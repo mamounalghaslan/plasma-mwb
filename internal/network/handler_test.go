@@ -201,9 +201,13 @@ func TestHandleMouseReplaysRelativeMotionAsAbsolute(t *testing.T) {
 	if len(fm.moves) != 2 {
 		t.Fatalf("got %d moves, want 2", len(fm.moves))
 	}
-	// +7px -> +238 ABS units; -3px -> -163 ABS units, from (32768,32768).
-	if got := fm.moves[1]; got[0] != 33006 || got[1] != 32605 {
-		t.Errorf("relative move = %v, want [33006 32605]", got)
+	// +7px -> +238.93 ABS units; -3px -> -163.84, from (32768,32768). The
+	// device gets the whole part, 33006.93 -> 33006 and 32604.16 -> 32604, and
+	// the cursor carries the rest into the next packet. The y value was 32605
+	// while ScaleDelta truncated toward zero, which pushed negative moves a
+	// fraction too far on every packet.
+	if got := fm.moves[1]; got[0] != 33006 || got[1] != 32604 {
+		t.Errorf("relative move = %v, want [33006 32604]", got)
 	}
 }
 
