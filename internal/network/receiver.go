@@ -10,7 +10,17 @@ import (
 )
 
 // ReceiveLoop reads packets from the connection and dispatches them.
+//
+// It also owns the outbound heartbeat for the life of the connection. MWB uses
+// HeartbeatEx as its machine announcement, so a connection that only ever
+// answers the peer's traffic is never listed as a machine and gets reaped for
+// idleness. Tying the loop's lifetime to this function means it starts and stops
+// exactly with the connection, with no goroutine left over per reconnect.
 func ReceiveLoop(conn *Conn, handler *Handler) error {
+	stop := make(chan struct{})
+	defer close(stop)
+	go runHeartbeat(conn, conn.MachineID, conn.LocalName, heartbeatInterval, stop)
+
 	for {
 		pkt, err := conn.RecvPacket()
 		if err != nil {

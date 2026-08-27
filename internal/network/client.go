@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,7 +23,15 @@ type Conn struct {
 	MachineID  uint32
 	LocalName  string
 	RemoteName string
-	nextID     atomic.Int32
+
+	// sendMu serialises writes to enc. Since the heartbeat runs on its own
+	// goroutine it can send at the same moment ReceiveLoop answers a Hi or a
+	// heartbeat, and the CBC writer chains state between blocks: two
+	// interleaved writes produce a stream the peer cannot decrypt. The ID is
+	// assigned under the same lock so wire order matches ID order, which the
+	// peer's dedup ring depends on.
+	sendMu sync.Mutex
+	nextID atomic.Int32
 }
 
 // Connect establishes a TCP connection, performs IV exchange and handshake.
@@ -181,6 +190,8 @@ func (c *Conn) doHandshake(machineName string) error {
 // Automatically assigns an incrementing packet ID (starting at 1) to avoid
 // the server's dedup ring buffer which is zero-initialized.
 func (c *Conn) SendPacket(p *protocol.Packet) error {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
 	p.ID = c.nextID.Add(1)
 	buf := p.Marshal()
 	protocol.StampPacket(buf, c.magic)
