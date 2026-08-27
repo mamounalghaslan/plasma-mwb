@@ -136,8 +136,21 @@ func run() error {
 	handler := &network.Handler{
 		Mouse:    mouse,
 		Keyboard: keyboard,
-		Mapper:   mapper,
 	}
+	handler.SetMapper(mapper)
+
+	// Watch for monitors appearing or disappearing while a connection is up.
+	// connectLoop re-detects before every dial, but heartbeats now keep links
+	// alive indefinitely, so a dial may not happen for hours — long enough for
+	// the cursor to stay mapped against a layout that no longer exists.
+	go watchDisplays(ctx, handler, func(c context.Context) (input.Mapper, error) {
+		cfg, _, _ := a.snapshot()
+		target := ""
+		if cfg != nil {
+			target = cfg.TargetScreen
+		}
+		return detectMapper(c, target)
+	}, displayPollInterval, mapper)
 
 	connectLoop(ctx, a, handler)
 	slog.Info("shutting down")
@@ -216,19 +229,16 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 			continue
 		}
 
-		// Re-sample the display layout on every attempt. Powering a monitor
-		// off or plugging one in changes the desktop union, and a stale union
-		// confines the cursor to a fraction of the remaining panel until the
-		// daemon is restarted. Writing handler.Mapper here needs no
-		// synchronisation: ReceiveLoop, the only reader, runs synchronously
-		// further down this same goroutine, so a read can never overlap this
-		// write.
+		// Re-sample before dialling so a reconnect always starts from current
+		// geometry. watchDisplays covers changes that happen while a connection
+		// is already up; this covers the gap after a long outage, before the
+		// watcher's next tick.
 		if m, err := detectMapper(ctx, cfg.TargetScreen); err != nil {
 			// A transient kscreen-doctor failure must not kill the daemon;
 			// the previous geometry is still the best guess we have.
 			slog.Warn("display re-detect failed; keeping previous geometry", "err", err)
 		} else {
-			handler.Mapper = m
+			handler.SetMapper(m)
 		}
 
 		addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.MessagePort())

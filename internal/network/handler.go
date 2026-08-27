@@ -3,6 +3,7 @@ package network
 
 import (
 	"log/slog"
+	"sync"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/input"
 	"github.com/mamounalghaslan/plasma-mwb/internal/protocol"
@@ -27,10 +28,33 @@ type Handler struct {
 	Mouse    MouseDevice
 	Keyboard KeyboardDevice
 
-	Mapper input.Mapper
+	// mu guards mapper. The display watcher rewrites it from its own goroutine
+	// whenever a monitor is plugged in or removed, while ReceiveLoop reads it
+	// on every pointer packet. It was a plain field while connectLoop was the
+	// only writer and ran on ReceiveLoop's own goroutine; the watcher makes
+	// that no longer true.
+	mu     sync.RWMutex
+	mapper input.Mapper
+
 	Cursor input.Cursor
 
 	logged int // raw-coordinate samples logged this process
+}
+
+// SetMapper republishes the coordinate mapper. Safe to call from any goroutine.
+func (h *Handler) SetMapper(m input.Mapper) {
+	h.mu.Lock()
+	h.mapper = m
+	h.mu.Unlock()
+}
+
+// currentMapper returns the mapper in force for this packet. It is read once
+// per pointer event so a layout change mid-stream cannot apply to one axis and
+// not the other.
+func (h *Handler) currentMapper() input.Mapper {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.mapper
 }
 
 // move injects pointer motion. Relative packets are replayed as absolute
@@ -43,13 +67,15 @@ func (h *Handler) move(x, y int32) error {
 		h.logged++
 	}
 
+	m := h.currentMapper()
+
 	var mx, my int32
 	if input.IsRelative(x, y) {
 		dx, dy := input.RelativeDelta(x, y)
-		sx, sy := h.Mapper.ScaleDelta(dx, dy)
+		sx, sy := m.ScaleDelta(dx, dy)
 		mx, my = h.Cursor.ApplyDelta(sx, sy)
 	} else {
-		mx, my = h.Mapper.MapAbsolute(x, y)
+		mx, my = m.MapAbsolute(x, y)
 		h.Cursor.Set(mx, my)
 	}
 	return h.Mouse.MoveTo(mx, my)

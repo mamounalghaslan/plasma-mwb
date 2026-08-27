@@ -2,6 +2,7 @@
 package network
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/display"
@@ -162,7 +163,8 @@ func TestHandleMouseMapsAbsoluteCoordinates(t *testing.T) {
 	fm := &fakeMouse{}
 	desktop := display.Rect{X: 0, Y: 0, W: 5120, H: 2640}
 	target := display.Rect{X: 0, Y: 0, W: 5120, H: 1440}
-	h := &Handler{Mouse: fm, Mapper: input.NewMapper(desktop, target)}
+	h := &Handler{Mouse: fm}
+	h.SetMapper(input.NewMapper(desktop, target))
 
 	pkt := &protocol.Packet{Type: protocol.Mouse}
 	pkt.Mouse.X = 65535
@@ -181,7 +183,8 @@ func TestHandleMouseMapsAbsoluteCoordinates(t *testing.T) {
 func TestHandleMouseReplaysRelativeMotionAsAbsolute(t *testing.T) {
 	fm := &fakeMouse{}
 	d := display.Rect{X: 0, Y: 0, W: 1920, H: 1200}
-	h := &Handler{Mouse: fm, Mapper: input.NewMapper(d, d)}
+	h := &Handler{Mouse: fm}
+	h.SetMapper(input.NewMapper(d, d))
 
 	// An absolute move first, so the cursor has a known origin.
 	abs := &protocol.Packet{Type: protocol.Mouse}
@@ -201,5 +204,55 @@ func TestHandleMouseReplaysRelativeMotionAsAbsolute(t *testing.T) {
 	// +7px -> +238 ABS units; -3px -> -163 ABS units, from (32768,32768).
 	if got := fm.moves[1]; got[0] != 33006 || got[1] != 32605 {
 		t.Errorf("relative move = %v, want [33006 32605]", got)
+	}
+}
+
+// TestHandlerMapperIsSafeForConcurrentUse locks in the race the display watcher
+// introduces. Before the hotplug fix, Mapper was written only by connectLoop and
+// read only by ReceiveLoop — the same goroutine, so a plain field was safe. The
+// watcher now rewrites it from its own goroutine whenever a monitor is plugged
+// in, which is a data race against every pointer packet. Run under -race.
+func TestHandlerMapperIsSafeForConcurrentUse(t *testing.T) {
+	fm := &fakeMouse{}
+	wide := display.Rect{X: 0, Y: 0, W: 5760, H: 1200}
+	narrow := display.Rect{X: 0, Y: 0, W: 1920, H: 1200}
+
+	h := &Handler{Mouse: fm}
+	h.SetMapper(input.NewMapper(narrow, narrow))
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	// The watcher: republishes a new layout as fast as it can.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if i%2 == 0 {
+				h.SetMapper(input.NewMapper(wide, wide))
+			} else {
+				h.SetMapper(input.NewMapper(narrow, narrow))
+			}
+		}
+	}()
+
+	// ReceiveLoop's side: dispatch pointer motion through the same handler.
+	for i := 0; i < 500; i++ {
+		pkt := &protocol.Packet{Type: protocol.Mouse}
+		pkt.Mouse.X, pkt.Mouse.Y = int32(i%65535), int32(i%65535)
+		pkt.Mouse.DwFlags = protocol.WM_MOUSEMOVE
+		h.HandlePacket(pkt)
+	}
+
+	close(stop)
+	wg.Wait()
+
+	if len(fm.moves) != 500 {
+		t.Errorf("got %d moves, want 500", len(fm.moves))
 	}
 }
