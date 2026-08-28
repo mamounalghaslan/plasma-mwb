@@ -49,6 +49,21 @@ func securityKey(cfg *config.Config) (string, error) {
 	return k, nil
 }
 
+// localName is the name this machine answers to before any connection has been
+// made. cfg is nil until the applet calls SetConfig, which is the documented
+// "no config.toml yet" start-up path — dereferencing it here crashed the daemon
+// milliseconds after it exported its D-Bus service, and with the unit's
+// StartLimitBurst=3 systemd then gave up on it entirely.
+//
+// The fallback is config.DefaultName so that a daemon with no config file
+// introduces itself exactly as one whose config file omits `name` does.
+func localName(cfg *config.Config) string {
+	if cfg == nil {
+		return config.DefaultName()
+	}
+	return cfg.Name
+}
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -169,7 +184,7 @@ func run() error {
 	handler := &network.Handler{
 		Mouse:     mouse,
 		Keyboard:  keyboard,
-		LocalName: cfg.Name,
+		LocalName: localName(cfg),
 	}
 	handler.SetMapper(mapper)
 	handler.Cursor.Center()

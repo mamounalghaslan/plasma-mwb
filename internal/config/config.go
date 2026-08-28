@@ -33,6 +33,38 @@ type fileConfig struct {
 	Key          string `toml:"key"`
 }
 
+// maxNameLen is how many bytes MWB puts on the wire for a machine name.
+const maxNameLen = 15
+
+// DefaultName returns the machine name to use when the configuration does not
+// supply one: this host's name, cut to what fits on the wire.
+//
+// Load calls it for a config file with no `name`, and the daemon calls it when
+// there is no config file at all, so both paths present the same identity to
+// the peer instead of two subtly different fallbacks.
+func DefaultName() string {
+	hostname, _ := os.Hostname()
+	if hostname == "" {
+		// Anything beats an empty machine name: MWB lists it as a blank row
+		// and the machine matrix cannot name a machine it cannot label.
+		hostname = "linux"
+	}
+	return truncateName(hostname)
+}
+
+// truncateName cuts name to maxNameLen bytes, dropping a partial rune at the
+// end rather than leaving invalid UTF-8 behind.
+func truncateName(name string) string {
+	if len(name) <= maxNameLen {
+		return name
+	}
+	name = name[:maxNameLen]
+	for !utf8.ValidString(name) {
+		name = name[:len(name)-1]
+	}
+	return name
+}
+
 // DefaultPath returns ~/.config/plasma-mwb/config.toml.
 func DefaultPath() string {
 	dir, err := os.UserConfigDir()
@@ -66,19 +98,9 @@ func Load(path string) (*Config, error) {
 		cfg.Port = 15100
 	}
 	if cfg.Name == "" {
-		hostname, _ := os.Hostname()
-		if hostname == "" {
-			hostname = "linux"
-		}
-		cfg.Name = hostname
+		cfg.Name = DefaultName()
 	}
-	// Truncate to 15 bytes safely, dropping any partial rune at the end.
-	if len(cfg.Name) > 15 {
-		cfg.Name = cfg.Name[:15]
-		for !utf8.ValidString(cfg.Name) {
-			cfg.Name = cfg.Name[:len(cfg.Name)-1]
-		}
-	}
+	cfg.Name = truncateName(cfg.Name)
 	return &cfg, nil
 }
 
