@@ -273,10 +273,17 @@ func (a *app) SetConfig(host, name string) error {
 	if err := config.Save(a.cfgPath, &cfg); err != nil {
 		return err
 	}
+	// Resolved before Update, not inside it: securityKey may reach KWallet over
+	// D-Bus, and that round trip has no business running under the store's lock.
+	// Reading cfg.SecurityKey() directly here was a bug -- it sees only the
+	// environment variable, so a key that lives in the wallet reported
+	// Configured=false and left the widget's Connect button disabled with a
+	// perfectly good key set.
+	key, _ := securityKey(&cfg)
 	a.store.Update(func(s *state.Snapshot) {
 		s.Host = cfg.Host
 		s.MachineName = cfg.Name
-		s.Configured = cfg.Host != "" && cfg.SecurityKey() != ""
+		s.Configured = cfg.Host != "" && key != ""
 	})
 	// Tear down any live connection to the OLD host so connectLoop redials
 	// with the new config instead of continuing to talk to the stale peer.
