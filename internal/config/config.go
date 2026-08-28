@@ -1,0 +1,143 @@
+// internal/config/config.go
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"unicode/utf8"
+
+	"github.com/BurntSushi/toml"
+)
+
+// ErrKeyInFile reports a security key found in config.toml, which is never
+// allowed: the key belongs in KWallet or the environment.
+var ErrKeyInFile = errors.New("config.toml contains a `key` field: the security key must come from KWallet or MWB_SECURITY_KEY")
+
+// Config is the on-disk configuration. It never holds the security key.
+type Config struct {
+	Host         string `toml:"host"`
+	Name         string `toml:"name"`
+	Port         int    `toml:"port"`
+	TargetScreen string `toml:"target_screen"`
+}
+
+// fileConfig mirrors Config plus the forbidden key field, so a stale key is
+// reported rather than silently ignored.
+type fileConfig struct {
+	Host         string `toml:"host"`
+	Name         string `toml:"name"`
+	Port         int    `toml:"port"`
+	TargetScreen string `toml:"target_screen"`
+	Key          string `toml:"key"`
+}
+
+// maxNameLen is how many bytes MWB puts on the wire for a machine name.
+const maxNameLen = 15
+
+// DefaultName returns the machine name to use when the configuration does not
+// supply one: this host's name, cut to what fits on the wire.
+//
+// Load calls it for a config file with no `name`, and the daemon calls it when
+// there is no config file at all, so both paths present the same identity to
+// the peer instead of two subtly different fallbacks.
+func DefaultName() string {
+	hostname, _ := os.Hostname()
+	if hostname == "" {
+		// Anything beats an empty machine name: MWB lists it as a blank row
+		// and the machine matrix cannot name a machine it cannot label.
+		hostname = "linux"
+	}
+	return truncateName(hostname)
+}
+
+// truncateName cuts name to maxNameLen bytes, dropping a partial rune at the
+// end rather than leaving invalid UTF-8 behind.
+func truncateName(name string) string {
+	if len(name) <= maxNameLen {
+		return name
+	}
+	name = name[:maxNameLen]
+	for !utf8.ValidString(name) {
+		name = name[:len(name)-1]
+	}
+	return name
+}
+
+// DefaultPath returns ~/.config/plasma-mwb/config.toml.
+func DefaultPath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(dir, "plasma-mwb", "config.toml")
+}
+
+// Load reads and validates the configuration at path.
+func Load(path string) (*Config, error) {
+	var fc fileConfig
+	if _, err := toml.DecodeFile(path, &fc); err != nil {
+		return nil, fmt.Errorf("decode config: %w", err)
+	}
+	if fc.Key != "" {
+		return nil, ErrKeyInFile
+	}
+
+	cfg := Config{
+		Host:         fc.Host,
+		Name:         fc.Name,
+		Port:         fc.Port,
+		TargetScreen: fc.TargetScreen,
+	}
+	if cfg.Host == "" {
+		return nil, fmt.Errorf("config: host is required")
+	}
+	if cfg.Port == 0 {
+		cfg.Port = 15100
+	}
+	if cfg.Name == "" {
+		cfg.Name = DefaultName()
+	}
+	cfg.Name = truncateName(cfg.Name)
+	return &cfg, nil
+}
+
+// Save writes the configuration, creating the directory if needed. It never
+// writes the security key: Config has no field for it. The key lives in
+// KWallet, or in MWB_SECURITY_KEY for a headless run, and never in a file this
+// function could serialize.
+func Save(path string, c *Config) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create config dir: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open config: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := toml.NewEncoder(f).Encode(c); err != nil {
+		return fmt.Errorf("encode config: %w", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return fmt.Errorf("chmod config: %w", err)
+	}
+	return nil
+}
+
+// SecurityKey returns the MWB security key from the environment.
+func (c *Config) SecurityKey() string {
+	return os.Getenv("MWB_SECURITY_KEY")
+}
+
+// MessagePort is the port MWB uses for the message channel.
+//
+// Port is a BASE port, not the port the daemon dials. Mouse Without Borders
+// uses two adjacent ports — the base for its handshake/discovery channel and
+// base+1 for the message channel the daemon actually connects to. With the
+// default port = 15100 the daemon dials 15101. Setting port = 15101 makes it
+// dial 15102 and loop on connection-refused.
+func (c *Config) MessagePort() int {
+	return c.Port + 1
+}

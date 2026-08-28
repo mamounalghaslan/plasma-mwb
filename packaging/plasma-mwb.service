@@ -1,0 +1,27 @@
+[Unit]
+Description=Mouse Without Borders client for Plasma
+Documentation=https://github.com/mamounalghaslan/plasma-mwb
+PartOf=graphical-session.target
+After=graphical-session.target
+# Explicit rather than inherited: a missing /dev/uinput or undetectable
+# display is a real configuration error, so it should fail the unit
+# instead of retrying forever. These bound how many times systemd will
+# restart it within the window before giving up.
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/mwbd
+# systemd user services do not inherit the login shell environment, so
+# MWB_SECURITY_KEY must be supplied here. Create %h/.config/plasma-mwb/env
+# containing a single line: MWB_SECURITY_KEY=<key>, and chmod it 0600.
+# The leading '-' makes the file optional so the unit still starts (and
+# logs a clear "key not set" warning) without it.
+EnvironmentFile=-%h/.config/plasma-mwb/env
+Restart=on-failure
+RestartSec=5
+Slice=session.slice
+
+[Install]
+WantedBy=graphical-session.target

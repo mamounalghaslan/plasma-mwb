@@ -1,0 +1,396 @@
+// cmd/mwbd/app_test.go
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/mamounalghaslan/plasma-mwb/internal/config"
+	"github.com/mamounalghaslan/plasma-mwb/internal/state"
+)
+
+// TestDisconnectClearsErrorState locks in finding 2: a user-initiated
+// Disconnect must not leave a stale LastError (or any other connected-state
+// field) behind, even though closing the connection makes ReceiveLoop return
+// a "use of closed network connection" error that connectLoop would
+// otherwise be tempted to publish.
+func TestDisconnectClearsErrorState(t *testing.T) {
+	store := state.NewStore()
+	a := newApp("", nil, store)
+
+	store.Update(func(s *state.Snapshot) {
+		s.Phase = state.Connected
+		s.RemoteName = "DESKTOP-OLD"
+		s.ConnectedSince = 12345
+		s.HasFocus = true
+		s.LastError = "some stale error"
+	})
+
+	if err := a.Disconnect(); err != nil {
+		t.Fatalf("Disconnect() returned error: %v", err)
+	}
+
+	snap := store.Get()
+	if snap.Phase != state.Disconnected {
+		t.Errorf("Phase = %q, want %q", snap.Phase, state.Disconnected)
+	}
+	if snap.LastError != "" {
+		t.Errorf("LastError = %q, want empty", snap.LastError)
+	}
+	if snap.RemoteName != "" {
+		t.Errorf("RemoteName = %q, want empty", snap.RemoteName)
+	}
+	if snap.ConnectedSince != 0 {
+		t.Errorf("ConnectedSince = %d, want 0", snap.ConnectedSince)
+	}
+	if snap.HasFocus {
+		t.Errorf("HasFocus = true, want false")
+	}
+}
+
+// TestDisconnectNilConn asserts Disconnect is safe to call when there is no
+// live connection (a.conn is nil) — the common case, e.g. before any
+// connection has ever been made.
+func TestDisconnectNilConn(t *testing.T) {
+	store := state.NewStore()
+	a := newApp("", nil, store)
+
+	if err := a.Disconnect(); err != nil {
+		t.Fatalf("Disconnect() with nil conn returned error: %v", err)
+	}
+
+	snap := store.Get()
+	if snap.Phase != state.Disconnected {
+		t.Errorf("Phase = %q, want %q", snap.Phase, state.Disconnected)
+	}
+}
+
+// errCloser is a stand-in for a live connection: it records that Close ran.
+type errCloser struct{ closed bool }
+
+func (c *errCloser) Close() error {
+	c.closed = true
+	return nil
+}
+
+// TestSetConnAfterShutdown locks in finding 1: once shutdown() has latched,
+// a dial that completed during the shutdown window must not be adopted. If
+// setConn stored it anyway, ReceiveLoop would block on it forever and SIGTERM
+// would escalate to SIGKILL.
+func TestSetConnAfterShutdown(t *testing.T) {
+	a := newApp("", nil, state.NewStore())
+
+	a.shutdown()
+
+	c := &errCloser{}
+	if a.setConn(c) {
+		t.Errorf("setConn() = true after shutdown(), want false")
+	}
+	if !c.closed {
+		t.Errorf("setConn() did not close the rejected connection")
+	}
+	a.mu.Lock()
+	stored := a.conn
+	a.mu.Unlock()
+	if stored != nil {
+		t.Errorf("a.conn = %v after a rejected setConn, want nil", stored)
+	}
+}
+
+// TestShutdownClosesLiveConn asserts the other half of finding 1: an
+// already-established connection is closed, which is what unblocks ReceiveLoop.
+func TestShutdownClosesLiveConn(t *testing.T) {
+	a := newApp("", nil, state.NewStore())
+
+	c := &errCloser{}
+	if !a.setConn(c) {
+		t.Fatalf("setConn() = false before shutdown, want true")
+	}
+	a.shutdown()
+	if !c.closed {
+		t.Errorf("shutdown() did not close the live connection")
+	}
+	if a.setConn(&errCloser{}) {
+		t.Errorf("setConn() = true after shutdown(), want false")
+	}
+}
+
+// TestSetConfigBumpsGeneration locks in finding 2: connectLoop compares the
+// generation it captured before dialling against the current one, so a
+// SetConfig issued mid-dial must be visible as a change. Without the bump the
+// daemon stays pinned to the old host.
+func TestSetConfigBumpsGeneration(t *testing.T) {
+	store := state.NewStore()
+	a := newApp(filepath.Join(t.TempDir(), "config.toml"), nil, store)
+
+	_, _, gen0 := a.snapshot()
+
+	if err := a.SetConfig("192.168.1.10", "linux"); err != nil {
+		t.Fatalf("SetConfig() returned error: %v", err)
+	}
+	cfg, enabled, gen1 := a.snapshot()
+	if gen1 == gen0 {
+		t.Errorf("generation unchanged after SetConfig: %d", gen1)
+	}
+	if !enabled {
+		t.Errorf("enabled = false after SetConfig, want true")
+	}
+	if cfg == nil || cfg.Host != "192.168.1.10" {
+		t.Errorf("cfg = %+v, want host 192.168.1.10", cfg)
+	}
+
+	if err := a.SetConfig("192.168.1.11", "linux"); err != nil {
+		t.Fatalf("second SetConfig() returned error: %v", err)
+	}
+	if _, _, gen2 := a.snapshot(); gen2 == gen1 {
+		t.Errorf("generation unchanged after the second SetConfig: %d", gen2)
+	}
+}
+
+// TestSetConfigWithoutPathDoesNotSave locks in finding 11: --fake runs with an
+// empty config path, and must not be able to overwrite the user's real
+// config.toml through a D-Bus SetConfig.
+func TestSetConfigWithoutPathDoesNotSave(t *testing.T) {
+	store := state.NewStore()
+	a := newApp("", nil, store)
+
+	if err := a.SetConfig("192.168.1.10", "linux"); err == nil {
+		t.Fatalf("SetConfig() with an empty cfgPath returned nil, want an error")
+	}
+
+	cfg, _, gen := a.snapshot()
+	if cfg != nil {
+		t.Errorf("cfg = %+v after a refused SetConfig, want nil", cfg)
+	}
+	if gen != 0 {
+		t.Errorf("generation = %d after a refused SetConfig, want 0", gen)
+	}
+	if snap := store.Get(); snap.Host != "" {
+		t.Errorf("Host = %q after a refused SetConfig, want empty", snap.Host)
+	}
+}
+
+// TestSetConfigWritesConfigFile asserts the happy path still persists, so the
+// finding 11 guard cannot be satisfied by simply never saving.
+func TestSetConfigWritesConfigFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	a := newApp(path, nil, state.NewStore())
+
+	if err := a.SetConfig("192.168.1.10", "linux"); err != nil {
+		t.Fatalf("SetConfig() returned error: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("config was not written to %s: %v", path, err)
+	}
+}
+
+// TestConnectRequestsBackoffReset locks in finding 10: Connect is specified as
+// "idempotent; resets backoff", and hands that request to connectLoop through
+// the resetBackoff flag.
+func TestConnectRequestsBackoffReset(t *testing.T) {
+	store := state.NewStore()
+	a := newApp(filepath.Join(t.TempDir(), "config.toml"), nil, store)
+
+	if err := a.Connect(); err == nil {
+		t.Fatalf("Connect() without a config returned nil, want an error")
+	}
+	if a.resetBackoff.Load() {
+		t.Errorf("resetBackoff set by a Connect that failed")
+	}
+
+	if err := a.SetConfig("192.168.1.10", "linux"); err != nil {
+		t.Fatalf("SetConfig() returned error: %v", err)
+	}
+	if err := a.Connect(); err != nil {
+		t.Fatalf("Connect() returned error: %v", err)
+	}
+	if !a.resetBackoff.CompareAndSwap(true, false) {
+		t.Errorf("Connect() did not request a backoff reset")
+	}
+	if a.resetBackoff.Load() {
+		t.Errorf("resetBackoff still set after connectLoop cleared it")
+	}
+}
+
+// TestSelfClosedFlag locks in finding 3: a teardown caused by our own
+// closeConn (Disconnect or SetConfig) must be distinguishable from a peer
+// error, so connectLoop does not publish "use of closed network connection"
+// as a fault. The flag is read-and-cleared, so a later genuine error surfaces.
+func TestSelfClosedFlag(t *testing.T) {
+	a := newApp(filepath.Join(t.TempDir(), "config.toml"), nil, state.NewStore())
+
+	if a.takeSelfClosed() {
+		t.Errorf("takeSelfClosed() = true on a fresh app, want false")
+	}
+
+	// No live connection: nothing was torn down, so nothing to excuse.
+	a.closeConn()
+	if a.takeSelfClosed() {
+		t.Errorf("takeSelfClosed() = true after closeConn with a nil conn")
+	}
+
+	if !a.setConn(&errCloser{}) {
+		t.Fatalf("setConn() = false, want true")
+	}
+	if err := a.SetConfig("192.168.1.10", "linux"); err != nil {
+		t.Fatalf("SetConfig() returned error: %v", err)
+	}
+	if !a.takeSelfClosed() {
+		t.Errorf("takeSelfClosed() = false after SetConfig closed a live conn")
+	}
+	if a.takeSelfClosed() {
+		t.Errorf("takeSelfClosed() did not clear the flag")
+	}
+}
+
+// TestAdoptRejectsAfterDisconnect covers the window between connectLoop
+// deciding to keep a freshly dialled connection and actually recording it.
+// Disconnect landing there finds a.conn still nil, so it closes nothing; if
+// adoption only re-checked the shutdown latch, the loop would go on to inject
+// remote input after the user asked it to stop.
+func TestAdoptRejectsAfterDisconnect(t *testing.T) {
+	a := newApp("", &config.Config{Host: "10.0.0.1", Port: 15100}, state.NewStore())
+
+	_, enabled, gen := a.snapshot()
+	if !enabled {
+		t.Fatalf("newApp with a config should start enabled")
+	}
+
+	// Disconnect runs while the dial is in flight: a.conn is still nil.
+	if err := a.Disconnect(); err != nil {
+		t.Fatalf("Disconnect() returned error: %v", err)
+	}
+
+	c := &errCloser{}
+	if a.adopt(c, gen) {
+		t.Errorf("adopt() = true after Disconnect(), want false")
+	}
+	if !c.closed {
+		t.Errorf("adopt() did not close the rejected connection")
+	}
+	a.mu.Lock()
+	stored := a.conn
+	a.mu.Unlock()
+	if stored != nil {
+		t.Errorf("a.conn = %v after a rejected adopt, want nil", stored)
+	}
+}
+
+// TestAdoptRejectsStaleGeneration asserts the same gate closes on a SetConfig
+// that retargets the daemon mid-dial, so the connection to the old host is
+// dropped rather than used.
+func TestAdoptRejectsStaleGeneration(t *testing.T) {
+	dir := t.TempDir()
+	a := newApp(filepath.Join(dir, "config.toml"),
+		&config.Config{Host: "10.0.0.1", Port: 15100}, state.NewStore())
+
+	_, _, gen := a.snapshot()
+	if err := a.SetConfig("10.0.0.2", "linux"); err != nil {
+		t.Fatalf("SetConfig() returned error: %v", err)
+	}
+
+	c := &errCloser{}
+	if a.adopt(c, gen) {
+		t.Errorf("adopt() = true with a stale generation, want false")
+	}
+	if !c.closed {
+		t.Errorf("adopt() did not close the stale connection")
+	}
+}
+
+// TestAdoptAcceptsWhenNothingChanged is the control: with no Disconnect,
+// SetConfig or shutdown in between, the connection is adopted normally.
+func TestAdoptAcceptsWhenNothingChanged(t *testing.T) {
+	a := newApp("", &config.Config{Host: "10.0.0.1", Port: 15100}, state.NewStore())
+
+	_, _, gen := a.snapshot()
+	c := &errCloser{}
+	if !a.adopt(c, gen) {
+		t.Fatalf("adopt() = false with nothing changed, want true")
+	}
+	if c.closed {
+		t.Errorf("adopt() closed a connection it accepted")
+	}
+	a.mu.Lock()
+	stored := a.conn
+	a.mu.Unlock()
+	if stored != c {
+		t.Errorf("a.conn = %v, want the adopted connection", stored)
+	}
+}
+
+// TestPublishConfiguredWithoutAConfig: with no config there is no host, so
+// nothing can be configured — and there is no reason to ask KWallet either.
+func TestPublishConfiguredWithoutAConfig(t *testing.T) {
+	store := state.NewStore()
+	store.Update(func(s *state.Snapshot) { s.Configured = true })
+	a := newApp("", nil, store)
+
+	a.publishConfigured()
+
+	if store.Get().Configured {
+		t.Error("Configured = true with no config at all, want false")
+	}
+}
+
+// TestPublishConfiguredNeedsAHostAndAKey covers the rule itself. It is the
+// single implementation behind SetConfig, SetSecurityKey and ClearSecurityKey,
+// the last two of which used to leave Configured untouched: a key set from the
+// widget onto an already-hosted config left the applet insisting the user had
+// not configured anything while the daemon was connected.
+//
+// MWB_SECURITY_KEY is set so the key resolves from the environment: the test
+// must not depend on — or write to — the developer's real wallet.
+func TestPublishConfiguredNeedsAHostAndAKey(t *testing.T) {
+	t.Setenv("MWB_SECURITY_KEY", "placeholder")
+
+	store := state.NewStore()
+	a := newApp("", &config.Config{Host: "10.0.0.5", Name: "linux"}, store)
+	a.publishConfigured()
+	if !store.Get().Configured {
+		t.Error("Configured = false with both a host and a key, want true")
+	}
+
+	noHost := state.NewStore()
+	b := newApp("", &config.Config{Name: "linux"}, noHost)
+	b.publishConfigured()
+	if noHost.Get().Configured {
+		t.Error("Configured = true with a key but no host, want false")
+	}
+}
+
+// TestSetConfigOnAFreshConfigKeepsAName covers the first-run path: no
+// config.toml exists, so SetConfig builds the config itself. localName() only
+// guards the nil-cfg case, so a config constructed here with a zero Name
+// escaped every guard and reached the wire.
+//
+// An empty name is not cosmetic. MWB matches switch targets by machine name,
+// so matrix.slotOf("") never hits and edge switching silently degrades to the
+// heuristic. It also persists, so the damage outlives the session that caused
+// it — and the widget's own first save is exactly this call, since the name
+// field starts empty when the daemon has no config to report.
+func TestSetConfigOnAFreshConfigKeepsAName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	store := state.NewStore()
+	a := newApp(path, nil, store)
+
+	if err := a.SetConfig("192.168.1.10", ""); err != nil {
+		t.Fatalf("SetConfig() returned error: %v", err)
+	}
+
+	if got := store.Get().MachineName; got == "" {
+		t.Error("MachineName is empty after SetConfig on a fresh config, want a default")
+	}
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load() returned error: %v", err)
+	}
+	if cfg.Name == "" {
+		t.Errorf("persisted name is empty, want %q", config.DefaultName())
+	}
+	if cfg.Name != config.DefaultName() {
+		t.Errorf("persisted name = %q, want %q", cfg.Name, config.DefaultName())
+	}
+}
