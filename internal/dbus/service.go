@@ -25,6 +25,8 @@ type Actions interface {
 	Connect() error
 	Disconnect() error
 	SetConfig(host, name string) error
+	SetSecurityKey(key string) error
+	ClearSecurityKey() error
 }
 
 // PropsFromSnapshot converts a state snapshot into D-Bus property values.
@@ -78,6 +80,31 @@ func (s *Service) Disconnect() *godbus.Error {
 // SetConfig persists the host and machine name, then reconnects.
 func (s *Service) SetConfig(host, name string) *godbus.Error {
 	if err := s.actions.SetConfig(host, name); err != nil {
+		return godbus.MakeFailedError(err)
+	}
+	return nil
+}
+
+// SetSecurityKey stores the MWB security key in KWallet.
+//
+// Write-only by design: there is no matching getter, so the applet can set a
+// key but never read one back. The key crosses this boundary exactly once, on
+// its way from the config field to the wallet.
+func (s *Service) SetSecurityKey(key string) *godbus.Error {
+	if key == "" {
+		return godbus.NewError(Interface+".Error.InvalidKey",
+			[]any{"security key must not be empty; use ClearSecurityKey to remove it"})
+	}
+	if err := s.actions.SetSecurityKey(key); err != nil {
+		return godbus.MakeFailedError(err)
+	}
+	return nil
+}
+
+// ClearSecurityKey removes the stored key. Removing a key that was never set
+// succeeds.
+func (s *Service) ClearSecurityKey() *godbus.Error {
+	if err := s.actions.ClearSecurityKey(); err != nil {
 		return godbus.MakeFailedError(err)
 	}
 	return nil

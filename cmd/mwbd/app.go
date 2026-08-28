@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/config"
+	"github.com/mamounalghaslan/plasma-mwb/internal/secrets"
 	"github.com/mamounalghaslan/plasma-mwb/internal/state"
 )
 
@@ -213,6 +214,34 @@ func (a *app) Disconnect() error {
 	})
 	a.wake()
 	return nil
+}
+
+// SetSecurityKey stores the key and retries the connection with it. A key that
+// was just corrected is almost always followed by the user expecting a
+// connection, so this resets the backoff rather than waiting out the current
+// delay.
+func (a *app) SetSecurityKey(key string) error {
+	w, err := secrets.Open()
+	if err != nil {
+		return err
+	}
+	if err := w.Write(key); err != nil {
+		return err
+	}
+	return a.Connect()
+}
+
+// ClearSecurityKey removes the key and stops trying to connect, since nothing
+// can authenticate without it.
+func (a *app) ClearSecurityKey() error {
+	w, err := secrets.Open()
+	if err != nil {
+		return err
+	}
+	if err := w.Clear(); err != nil {
+		return err
+	}
+	return a.Disconnect()
 }
 
 // SetConfig persists the host and machine name, then reconnects.

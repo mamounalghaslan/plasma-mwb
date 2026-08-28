@@ -12,8 +12,8 @@ import (
 )
 
 // ErrKeyInFile reports a security key found in config.toml, which is never
-// allowed: the key belongs in the environment (and in KWallet from M5).
-var ErrKeyInFile = errors.New("config.toml contains a `key` field: the security key must come from MWB_SECURITY_KEY")
+// allowed: the key belongs in KWallet or the environment.
+var ErrKeyInFile = errors.New("config.toml contains a `key` field: the security key must come from KWallet or MWB_SECURITY_KEY")
 
 // Config is the on-disk configuration. It never holds the security key.
 type Config struct {

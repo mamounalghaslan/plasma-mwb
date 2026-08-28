@@ -19,9 +19,35 @@ import (
 	"github.com/mamounalghaslan/plasma-mwb/internal/display"
 	"github.com/mamounalghaslan/plasma-mwb/internal/input"
 	"github.com/mamounalghaslan/plasma-mwb/internal/network"
+	"github.com/mamounalghaslan/plasma-mwb/internal/secrets"
 	"github.com/mamounalghaslan/plasma-mwb/internal/state"
 	"github.com/mamounalghaslan/plasma-mwb/internal/supervisor"
 )
+
+// securityKey resolves the MWB security key.
+//
+// The environment wins so that the systemd unit's EnvironmentFile and ad-hoc
+// test runs keep working without touching the wallet. Otherwise it comes from
+// KWallet, which is the only place a key set through the applet is ever
+// written. There is no config.toml path: internal/config rejects a file that
+// contains a key.
+func securityKey(cfg *config.Config) (string, error) {
+	if k := cfg.SecurityKey(); k != "" {
+		return k, nil
+	}
+	w, err := secrets.Open()
+	if err != nil {
+		return "", fmt.Errorf("kwallet unavailable: %w", err)
+	}
+	k, err := w.Read()
+	if errors.Is(err, secrets.ErrNoKey) {
+		return "", errors.New("no security key set; set one from the widget's settings")
+	}
+	if err != nil {
+		return "", err
+	}
+	return k, nil
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -76,10 +102,11 @@ func run() error {
 
 	store := state.NewStore()
 	if cfg != nil {
+		key, _ := securityKey(cfg)
 		store.Update(func(s *state.Snapshot) {
 			s.Host = cfg.Host
 			s.MachineName = cfg.Name
-			s.Configured = cfg.Host != "" && cfg.SecurityKey() != ""
+			s.Configured = cfg.Host != "" && key != ""
 		})
 	}
 
@@ -107,8 +134,10 @@ func run() error {
 		return nil
 	}
 
-	if cfg != nil && cfg.SecurityKey() == "" {
-		slog.Warn("MWB_SECURITY_KEY is not set; the handshake will fail until it is")
+	if cfg != nil {
+		if _, err := securityKey(cfg); err != nil {
+			slog.Warn("no security key available yet; the handshake will fail until one is set", "err", err)
+		}
 	}
 
 	targetScreen := ""
@@ -265,7 +294,23 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 		})
 		slog.Info("connecting", "addr", addr)
 
-		conn, err := network.Connect(addr, cfg.SecurityKey(), cfg.Name, 10*time.Second)
+		key, keyErr := securityKey(cfg)
+		if keyErr != nil {
+			d := backoff.Next()
+			slog.Error("security key unavailable", "err", keyErr, "retry_in", d)
+			a.store.Update(func(s *state.Snapshot) {
+				s.Phase = state.Errored
+				s.LastError = keyErr.Error()
+				s.RemoteName = ""
+				s.ConnectedSince = 0
+			})
+			if !a.sleep(ctx, d) {
+				return
+			}
+			continue
+		}
+
+		conn, err := network.Connect(addr, key, cfg.Name, 10*time.Second)
 		if err != nil {
 			d := backoff.Next()
 			slog.Error("connection failed", "err", err, "retry_in", d)
