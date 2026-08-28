@@ -159,4 +159,14 @@ ColumnLayout {
         font: Kirigami.Theme.smallFont
         text: i18n("Set a host and security key in this widget's settings to connect.")
     }
+
+    RowLayout {
+        Layout.fillWidth: true
+        Item { Layout.fillWidth: true }
+        PlasmaComponents.Button {
+            icon.name: "configure"
+            text: i18n("Configure…")
+            onClicked: Plasmoid.internalAction("configure").trigger()
+        }
+    }
 }

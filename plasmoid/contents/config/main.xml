@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0
+                          http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+  <kcfgfile name=""/>
+  <!--
+    Deliberately empty. Settings belong to the daemon, not the applet: host and
+    machine name are persisted to config.toml through SetConfig, and the
+    security key goes to KWallet through SetSecurityKey. Storing copies here
+    would create a second source of truth that silently drifts.
+  -->
+  <group name="General"/>
+</kcfg>
