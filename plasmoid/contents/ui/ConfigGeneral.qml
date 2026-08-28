@@ -94,6 +94,14 @@ KCM.SimpleKCM {
     }
 
     function apply() {
+        // The daemon rejects an empty host, but Daemon.qml sends over
+        // asyncCall with no reply handler, so that rejection never comes back
+        // and the page would cheerfully report success for a change that did
+        // not happen. Catch it here, where the user can still see it.
+        if (hostField.text.trim().length === 0) {
+            feedback.text = i18n("Enter the address of the Windows machine.");
+            return;
+        }
         if (hostField.text !== daemon.host || nameField.text !== daemon.machineName) {
             daemon.setConfig(hostField.text, nameField.text);
         }
