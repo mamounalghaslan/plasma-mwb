@@ -42,29 +42,75 @@ Item {
     readonly property string lastError: { revision; return _read("LastError", ""); }
     readonly property bool configured: { revision; return _read("Configured", false) === true; }
 
+    // The `running` guard belongs here, not on one property: DBus.Properties
+    // keeps its last-read map when the name owner vanishes, so without it every
+    // property below would go on reporting whatever the dead daemon last said.
+    // The visible symptom was a tray icon showing "service offline" with the
+    // "input is here" dot still lit. Every reader depends on `revision`, which
+    // the watcher bumps on registration changes, so these bindings re-run.
     function _read(key, fallback) {
-        if (!props.properties) {
+        if (!running || !props.properties) {
             return fallback;
         }
         const v = props.properties[key];
         return (v === undefined || v === null) ? fallback : v;
     }
 
-    function _call(member, args) {
+    // The reject callback is handed the Plasma::DBusPendingReply itself, whose
+    // `error` is a Plasma::DBusError with `name` and `message`. Measured, not
+    // assumed: stringifying the argument directly yields
+    // "Plasma::DBusPendingReply(0x55…)", which is worse than no message at all.
+    //
+    // A bare DBusError is accepted too, because this module carries no API
+    // stability guarantee. Either way the rest of the applet only ever sees a
+    // string: no D-Bus type escapes this file.
+    function _errorText(err) {
+        if (err === undefined || err === null) {
+            return i18n("the service did not answer");
+        }
+        if (typeof err === "string") {
+            return err;
+        }
+        const e = (err.error !== undefined && err.error !== null) ? err.error : err;
+        if (e.message !== undefined && String(e.message).length > 0) {
+            return String(e.message);
+        }
+        if (e.name !== undefined && String(e.name).length > 0) {
+            return String(e.name);
+        }
+        return i18n("the service refused the request");
+    }
+
+    // onOk and onError are optional. Both are worth passing for anything the
+    // daemon can refuse: a locked or missing wallet fails SetSecurityKey and
+    // ClearSecurityKey, and every call fails with NameHasNoOwner while mwbd is
+    // down. Dropping the reply reported "Security key removed." for a secret
+    // that is still in the wallet.
+    function _call(member, args, onOk, onError) {
         DBus.SessionBus.asyncCall({
             service: root.serviceName,
             path: root.objectPath,
             iface: root.interfaceName,
             member: member,
             arguments: args === undefined ? [] : args
+        }, function() {
+            if (onOk) {
+                onOk();
+            }
+        }, function(err) {
+            const text = root._errorText(err);
+            console.warn("plasma-mwb:", member, "failed:", text);
+            if (onError) {
+                onError(text);
+            }
         });
     }
 
-    function connect() { _call("Connect"); }
-    function disconnect() { _call("Disconnect"); }
-    function setConfig(host, name) { _call("SetConfig", [host, name]); }
-    function setSecurityKey(key) { _call("SetSecurityKey", [key]); }
-    function clearSecurityKey() { _call("ClearSecurityKey"); }
+    function connect(onOk, onError) { _call("Connect", [], onOk, onError); }
+    function disconnect(onOk, onError) { _call("Disconnect", [], onOk, onError); }
+    function setConfig(host, name, onOk, onError) { _call("SetConfig", [host, name], onOk, onError); }
+    function setSecurityKey(key, onOk, onError) { _call("SetSecurityKey", [key], onOk, onError); }
+    function clearSecurityKey(onOk, onError) { _call("ClearSecurityKey", [], onOk, onError); }
 
     DBus.DBusServiceWatcher {
         id: watcher
