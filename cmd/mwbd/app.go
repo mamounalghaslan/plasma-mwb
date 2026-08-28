@@ -286,7 +286,14 @@ func (a *app) SetConfig(host, name string) error {
 
 	a.mu.Lock()
 	if a.cfg == nil {
-		a.cfg = &config.Config{Port: 15100}
+		// Seed the name, do not leave it zero. localName() covers the nil-cfg
+		// case, but the moment SetConfig builds a config this branch owns the
+		// fallback, and an empty name is not cosmetic: MWB matches switch
+		// targets by name, so matrix.slotOf("") never hits and switching falls
+		// back to the edge heuristic. First run is exactly this path -- no
+		// config.toml, then the widget sends host with the name field as the
+		// daemon reported it.
+		a.cfg = &config.Config{Port: 15100, Name: config.DefaultName()}
 	}
 	a.cfg.Host = host
 	if name != "" {

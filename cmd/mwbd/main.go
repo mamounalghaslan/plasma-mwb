@@ -343,7 +343,7 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 			continue
 		}
 
-		conn, err := network.Connect(addr, key, cfg.Name, 10*time.Second)
+		conn, err := network.Connect(addr, key, localName(cfg), 10*time.Second)
 		if err != nil {
 			d := backoff.Next()
 			slog.Error("connection failed", "err", err, "retry_in", d)

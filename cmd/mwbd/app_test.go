@@ -359,3 +359,38 @@ func TestPublishConfiguredNeedsAHostAndAKey(t *testing.T) {
 		t.Error("Configured = true with a key but no host, want false")
 	}
 }
+
+// TestSetConfigOnAFreshConfigKeepsAName covers the first-run path: no
+// config.toml exists, so SetConfig builds the config itself. localName() only
+// guards the nil-cfg case, so a config constructed here with a zero Name
+// escaped every guard and reached the wire.
+//
+// An empty name is not cosmetic. MWB matches switch targets by machine name,
+// so matrix.slotOf("") never hits and edge switching silently degrades to the
+// heuristic. It also persists, so the damage outlives the session that caused
+// it — and the widget's own first save is exactly this call, since the name
+// field starts empty when the daemon has no config to report.
+func TestSetConfigOnAFreshConfigKeepsAName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	store := state.NewStore()
+	a := newApp(path, nil, store)
+
+	if err := a.SetConfig("192.168.1.10", ""); err != nil {
+		t.Fatalf("SetConfig() returned error: %v", err)
+	}
+
+	if got := store.Get().MachineName; got == "" {
+		t.Error("MachineName is empty after SetConfig on a fresh config, want a default")
+	}
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load() returned error: %v", err)
+	}
+	if cfg.Name == "" {
+		t.Errorf("persisted name is empty, want %q", config.DefaultName())
+	}
+	if cfg.Name != config.DefaultName() {
+		t.Errorf("persisted name = %q, want %q", cfg.Name, config.DefaultName())
+	}
+}
