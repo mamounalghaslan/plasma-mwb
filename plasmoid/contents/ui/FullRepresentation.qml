@@ -3,6 +3,11 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Layouts
+// Required for the `Plasmoid` attached property. It is NOT ambient in every
+// file of the applet -- without this import `Plasmoid` is an undefined name,
+// and the Configure button's onClicked died with
+// "ReferenceError: Plasmoid is not defined" where only the QML log saw it.
+import org.kde.plasma.plasmoid
 import org.kde.plasma.components as PlasmaComponents
 import org.kde.plasma.extras as PlasmaExtras
 import org.kde.kirigami as Kirigami
