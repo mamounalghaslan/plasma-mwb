@@ -19,7 +19,7 @@ ColumnLayout {
     required property Daemon daemon
 
     Layout.preferredWidth: Kirigami.Units.gridUnit * 20
-    Layout.preferredHeight: Kirigami.Units.gridUnit * 12
+    Layout.preferredHeight: Kirigami.Units.gridUnit * 13
     spacing: Kirigami.Units.smallSpacing
 
     // Uptime is derived from a Unix timestamp, so it needs a tick to stay
@@ -48,6 +48,46 @@ ColumnLayout {
         return i18n("%1s", s);
     }
 
+    // The same names main.qml uses for the tray icon, so the popup and the
+    // panel never disagree about what state we are in. Verified against Breeze
+    // on 2026-08-27 -- do not substitute symbolic variants, they are not in
+    // the theme.
+    readonly property string statusIcon: {
+        switch (daemon.state) {
+        case "connected":   return "input-mouse";
+        case "connecting":  return "network-connect";
+        case "error":       return "state-error";
+        default:            return "network-disconnect";
+        }
+    }
+
+    readonly property string statusText: {
+        switch (daemon.state) {
+        case "connected":   return i18n("Connected");
+        case "connecting":  return i18n("Connecting…");
+        case "error":       return i18n("Not connected");
+        default:            return i18n("Disconnected");
+        }
+    }
+
+    // The detail belongs under the heading, not in a row of its own: "who and
+    // for how long" is one thought, and splitting it across two form rows was
+    // what left the popup looking like a table with nothing in it.
+    readonly property string statusSubtitle: {
+        switch (daemon.state) {
+        case "connected":
+            if (daemon.remoteName.length > 0 && daemon.connectedSince > 0) {
+                return i18n("%1 · %2", daemon.remoteName,
+                            formatUptime(now - daemon.connectedSince));
+            }
+            return daemon.remoteName.length > 0 ? daemon.remoteName : daemon.host;
+        case "connecting":
+            return i18n("Reaching %1…", daemon.host);
+        default:
+            return daemon.host.length > 0 ? daemon.host : i18n("No host configured");
+        }
+    }
+
     // ---- Service missing: say so, offer a hint, offer nothing else. ----
     PlasmaExtras.PlaceholderMessage {
         Layout.fillWidth: true
@@ -59,24 +99,88 @@ ColumnLayout {
     }
 
     // ---- Service present ----
-    Kirigami.FormLayout {
+    RowLayout {
         Layout.fillWidth: true
+        Layout.topMargin: Kirigami.Units.smallSpacing
         visible: full.daemon.running
+        spacing: Kirigami.Units.largeSpacing
 
-        PlasmaComponents.Label {
-            Kirigami.FormData.label: i18n("Status:")
-            text: {
-                switch (full.daemon.state) {
-                case "connected":    return i18n("Connected");
-                case "connecting":   return i18n("Connecting…");
-                case "error":        return i18n("Error");
-                default:             return i18n("Disconnected");
-                }
+        Kirigami.Icon {
+            source: full.statusIcon
+            Layout.preferredWidth: Kirigami.Units.iconSizes.large
+            Layout.preferredHeight: Kirigami.Units.iconSizes.large
+            Layout.alignment: Qt.AlignVCenter
+        }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 0
+
+            Kirigami.Heading {
+                Layout.fillWidth: true
+                level: 3
+                elide: Text.ElideRight
+                text: full.statusText
+            }
+
+            PlasmaComponents.Label {
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+                opacity: 0.7
+                font: Kirigami.Theme.smallFont
+                visible: text.length > 0
+                text: full.statusSubtitle
             }
         }
 
+        // The focus dot earns a place in the header: when input is actually
+        // crossing over, that is the single fact the popup exists to report.
+        RowLayout {
+            visible: full.daemon.state === "connected"
+            spacing: Kirigami.Units.smallSpacing
+
+            Rectangle {
+                width: Math.round(Kirigami.Units.iconSizes.small / 2)
+                height: width
+                radius: width / 2
+                Layout.alignment: Qt.AlignVCenter
+                color: full.daemon.hasFocus
+                    ? Kirigami.Theme.positiveTextColor
+                    : Kirigami.Theme.disabledTextColor
+            }
+
+            PlasmaComponents.Label {
+                font: Kirigami.Theme.smallFont
+                opacity: 0.7
+                text: full.daemon.hasFocus ? i18n("Here") : i18n("Remote")
+            }
+        }
+    }
+
+    // A styled banner rather than red body text: an error is a different kind
+    // of thing from a label, and it should not read as one.
+    Kirigami.InlineMessage {
+        Layout.fillWidth: true
+        visible: full.daemon.running && full.daemon.lastError.length > 0
+        type: Kirigami.MessageType.Error
+        text: full.daemon.lastError
+    }
+
+    Kirigami.InlineMessage {
+        Layout.fillWidth: true
+        visible: full.daemon.running && !full.daemon.configured
+            && full.daemon.lastError.length === 0
+        type: Kirigami.MessageType.Information
+        text: i18n("Set a host and security key to connect.")
+    }
+
+    Kirigami.FormLayout {
+        Layout.fillWidth: true
+        Layout.topMargin: Kirigami.Units.smallSpacing
+        visible: full.daemon.running
+
         PlasmaComponents.Label {
-            Kirigami.FormData.label: i18n("Host:")
+            Kirigami.FormData.label: i18n("Windows host:")
             text: full.daemon.host.length > 0 ? full.daemon.host : i18n("Not configured")
         }
 
@@ -91,51 +195,29 @@ ColumnLayout {
             visible: full.daemon.machineName.length > 0
             text: full.daemon.machineName
         }
-
-        PlasmaComponents.Label {
-            Kirigami.FormData.label: i18n("Connected for:")
-            visible: full.daemon.state === "connected" && full.daemon.connectedSince > 0
-            text: full.formatUptime(full.now - full.daemon.connectedSince)
-        }
-
-        RowLayout {
-            Kirigami.FormData.label: i18n("Input:")
-            visible: full.daemon.state === "connected"
-            spacing: Kirigami.Units.smallSpacing
-
-            Rectangle {
-                width: Math.round(Kirigami.Units.iconSizes.small / 2)
-                height: width
-                radius: width / 2
-                color: full.daemon.hasFocus
-                    ? Kirigami.Theme.positiveTextColor
-                    : Kirigami.Theme.disabledTextColor
-            }
-
-            PlasmaComponents.Label {
-                text: full.daemon.hasFocus
-                    ? i18n("On this machine")
-                    : i18n("On the remote machine")
-            }
-        }
     }
 
-    PlasmaComponents.Label {
+    Item { Layout.fillHeight: true }
+
+    // One footer, one row. The hint used to sit *after* the button row and
+    // beside the next one, which is why the buttons looked stacked and the
+    // text looked stranded.
+    Kirigami.Separator {
         Layout.fillWidth: true
-        visible: full.daemon.running && full.daemon.lastError.length > 0
-        wrapMode: Text.WordWrap
-        color: Kirigami.Theme.negativeTextColor
-        text: full.daemon.lastError
-    }
-
-    Item {
-        Layout.fillHeight: true
         visible: full.daemon.running
     }
 
     RowLayout {
         Layout.fillWidth: true
         visible: full.daemon.running
+        spacing: Kirigami.Units.smallSpacing
+
+        PlasmaComponents.Button {
+            icon.name: "configure"
+            text: i18n("Configure…")
+            flat: true
+            onClicked: Plasmoid.internalAction("configure").trigger()
+        }
 
         Item { Layout.fillWidth: true }
 
@@ -157,16 +239,11 @@ ColumnLayout {
         }
     }
 
-    PlasmaComponents.Label {
-        Layout.fillWidth: true
-        visible: full.daemon.running && !full.daemon.configured
-        wrapMode: Text.WordWrap
-        font: Kirigami.Theme.smallFont
-        text: i18n("Set a host and security key in this widget's settings to connect.")
-    }
-
+    // The service-down case gets its own footer: the placeholder above already
+    // says what to do, but Configure must stay reachable to fix a bad host.
     RowLayout {
         Layout.fillWidth: true
+        visible: !full.daemon.running
         Item { Layout.fillWidth: true }
         PlasmaComponents.Button {
             icon.name: "configure"
