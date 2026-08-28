@@ -98,6 +98,13 @@ Item {
                 onOk();
             }
         }, function(err) {
+            // A reply can land after the applet is torn down -- closing the
+            // config dialog with a call in flight does exactly that. Reaching
+            // through a destroyed root throws a TypeError that swallows the
+            // caller's onError along with it.
+            if (!root) {
+                return;
+            }
             const text = root._errorText(err);
             console.warn("plasma-mwb:", member, "failed:", text);
             if (onError) {

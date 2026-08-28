@@ -164,13 +164,16 @@ KCM.SimpleKCM {
         if (!page.unsavedChanges) {
             return; // OK on an untouched page: nothing to send, nothing to claim
         }
-        if (page.validationError.length > 0) {
-            page.report(page.validationError, true);
-            return;
-        }
+        // Order matters: when the service dies its properties are dropped, so
+        // the host field blanks and validationError becomes "enter an address".
+        // Reporting that would blame the user for the daemon being down.
         if (!daemon.running) {
             // Otherwise every call below fails with a raw NameHasNoOwner.
             page.report(i18n("The service is not running. Start it with: systemctl --user start plasma-mwb"), true);
+            return;
+        }
+        if (page.validationError.length > 0) {
+            page.report(page.validationError, true);
             return;
         }
 
