@@ -1,18 +1,34 @@
 # plasma-mwb
 
-Mouse Without Borders client for Plasma.
+Mouse Without Borders client for KDE Plasma.
 
-Share your Windows keyboard and mouse with a KDE Plasma / Wayland machine, using
-only [PowerToys Mouse Without Borders](https://learn.microsoft.com/en-us/windows/powertoys/mouse-without-borders)
-on the Windows side — no extra software to install there.
+Share your Windows keyboard and mouse with a Plasma / Wayland machine using only
+[PowerToys Mouse Without Borders](https://learn.microsoft.com/en-us/windows/powertoys/mouse-without-borders)
+on the Windows side — nothing extra to install there.
+
+## Built on bketelsen/mwb
+
+The protocol work in this project is not original. `mwbd` is derived from
+**[bketelsen/mwb](https://github.com/bketelsen/mwb)** (MIT), which reverse
+engineered the Mouse Without Borders wire protocol and implemented the
+handshake, packet encoding, machine matrix, and `uinput` injection that make
+talking to PowerToys possible at all. That is the hard part, and it was solved
+there first.
+
+What this project adds is the desktop integration: a D-Bus control surface, a
+Plasma system tray applet, KWallet-backed key storage, and a systemd user
+service. If you want the protocol implementation, go read the upstream project.
 
 ## Status
 
-The `mwbd` daemon and the `local.mwb` Plasma applet are both implemented. The
-daemon speaks the MWB wire protocol, injects input via `uinput`, and publishes
-state and controls on the session bus. The applet lives in the system tray and
-drives the daemon over D-Bus: connection status, connect/disconnect, an
-"input is here" indicator, and configuration (host and security key).
+Working and in daily use. The `mwbd` daemon speaks the MWB wire protocol,
+injects input through `uinput`, and publishes state and controls on the session
+bus. The `local.mwb` applet lives in the system tray and drives it.
+
+Verified against a real PowerToys peer, not a mock: the security key can be set
+from the widget with no environment file present, it lands in KWallet, and the
+handshake succeeds. The service survives a reboot, reaching a completed
+handshake ~350ms after session start with the key read from the wallet.
 
 ## Architecture
 
@@ -26,9 +42,9 @@ Two pieces, because a Plasma applet cannot open raw sockets or write to
 
 They talk over D-Bus on `io.github.mamounalghaslan.PlasmaMwb`.
 
-`mwbd` is derived from [bketelsen/mwb](https://github.com/bketelsen/mwb) (MIT),
-which implements the MWB protocol and uinput injection. This project adds the
-D-Bus control surface and the Plasma integration.
+The applet stores nothing of its own. Host and machine name live in the
+daemon's `config.toml`; the security key lives in KWallet. A second copy in the
+applet's own config would be a second source of truth that silently drifts.
 
 ## Requirements
 
@@ -41,32 +57,41 @@ D-Bus control surface and the Plasma integration.
 
 1. `make install` builds `mwbd`, installs it to `~/.local/bin/mwbd`, installs
    the systemd user unit to `~/.config/systemd/user/plasma-mwb.service`, and
-   installs (or upgrades) the `local.mwb` Plasma applet. Run it again any
-   time to pick up changes — it's idempotent. `make uninstall` reverses all
-   three.
+   installs (or upgrades) the `local.mwb` applet. Run it again any time to pick
+   up changes — it's idempotent. `make uninstall` reverses all three.
 2. Start the daemon: `systemctl --user enable --now plasma-mwb.service`. No
-   configuration file is needed first: with none, the daemon starts, logs
-   `no config yet; waiting for SetConfig`, and sits idle until the widget
-   gives it a host.
-3. Add the widget: open the system tray's own configuration ("Configure
-   System Tray..." → "Entries" or the tray's overflow arrow), and enable
-   "Mouse Without Borders" so its icon appears in the tray.
-4. Open the widget's settings and set the remote host and the shared
-   security key there. That is the whole configuration: the host and this
-   machine's name are written to `~/.config/plasma-mwb/config.toml` for you,
-   and the key goes to KWallet — never to `config.toml`, which only ever
-   holds non-secret settings.
+   configuration file is needed first: with none, the daemon starts and waits
+   for the widget to give it a host.
+3. Add the widget: "Configure System Tray…" → "Entries" → enable
+   "Mouse Without Borders".
+4. Open the widget's settings (the **Configure…** button in its popup) and set
+   the Windows host and the shared security key. That is the whole
+   configuration.
 
-For development, `MWB_SECURITY_KEY` in the daemon's environment overrides the
-wallet-stored key. If you use `~/.config/plasma-mwb/env` to set it for the
-systemd unit (`systemd` user services don't inherit your shell environment),
-that file must be `chmod 600` since it holds the key in plaintext.
+> **After `make install`, restart `plasmashell`** (`kquitapp6 plasmashell && kstart plasmashell`)
+> if the applet was already loaded. `kpackagetool6` updates the package on disk,
+> but a running `plasmashell` keeps the previously compiled QML in memory.
+
+## Using the widget
+
+The tray icon reflects the daemon's state, and the popup shows:
+
+- connection state, the peer's name, and how long the link has been up
+- a focus dot — green when input is being injected **here**, grey when it's
+  back on Windows
+- the configured host and this machine's name
+- errors as they happen, in the widget rather than only in the journal
+- a connect/disconnect toggle and a route into settings
+
+The icon stays in the panel even when disconnected, deliberately: the one
+control that matters when the link is down is the one you cannot click on a
+hidden icon. Set the tray entry to "Hidden" if you'd rather it collapse.
 
 ## Configuration
 
-The widget is the supported way to configure this, and step 4 of Install is
-all of it. `~/.config/plasma-mwb/config.toml` is written by the daemon; edit
-it by hand only for the settings the widget does not expose:
+The widget is the supported way to configure this. `~/.config/plasma-mwb/config.toml`
+is written by the daemon; edit it by hand only for settings the widget does not
+expose:
 
 | Key | Meaning |
 |---|---|
@@ -75,21 +100,114 @@ it by hand only for the settings the widget does not expose:
 | `port` | The MWB **base** port, default `15100`. The daemon connects on `port + 1`, so the default dials `15101` — set the base port here, not the message port. |
 | `target_screen` | Confine the remote pointer to one output (a connector name such as `HDMI-A-1`) instead of the whole desktop. Unset means the whole desktop. |
 
-Never put the security key in this file: `mwbd` refuses to load a
-`config.toml` that contains a `key` field, rather than quietly reading a
-secret out of a plaintext file. Restart the daemon after editing it by hand
+Never put the security key in this file: `mwbd` **refuses to load** a
+`config.toml` containing a key field rather than quietly reading a secret out
+of a plaintext file. Restart the daemon after editing by hand
 (`systemctl --user restart plasma-mwb.service`).
+
+For development, `MWB_SECURITY_KEY` in the daemon's environment overrides the
+wallet-stored key. If you set it via `~/.config/plasma-mwb/env` for the systemd
+unit (user services don't inherit your shell environment), that file must be
+`chmod 600` — it holds the key in plaintext.
+
+## D-Bus interface
+
+Service `io.github.mamounalghaslan.PlasmaMwb`, path
+`/io/github/mamounalghaslan/PlasmaMwb`, interface
+`io.github.mamounalghaslan.PlasmaMwb1`.
+
+| Member | Signature | Notes |
+|---|---|---|
+| `Connect` | — | Idempotent; resets the reconnect backoff |
+| `Disconnect` | — | Stops reconnecting until `Connect` |
+| `SetConfig` | `ss` | host, machine name. Persists and redials. Rejects an empty host |
+| `SetSecurityKey` | `s` | Writes to KWallet. **Write-only — there is no getter, by design** |
+| `ClearSecurityKey` | — | Removes it from the wallet |
+| `State` | `s` | `disconnected`, `connecting`, `connected`, `error` |
+| `Configured` | `b` | True when a host **and** a key are both available |
+| `Host`, `MachineName`, `RemoteName` | `s` | |
+| `ConnectedSince` | `x` | Unix seconds; `0` when not connected |
+| `HasFocus` | `b` | True while input is being injected on this machine |
+| `LastError` | `s` | Empty when healthy |
+
+All properties emit `PropertiesChanged`.
+
+## Development
+
+```
+make build     # build ./mwbd
+make test      # go test ./...
+make install   # install daemon, unit, and applet
+make uninstall # remove all three
+```
+
+`mwbd` flags:
+
+| Flag | Purpose |
+|---|---|
+| `--config PATH` | Override the config file location |
+| `--debug` | Debug logging |
+| `--fake` | Publish synthetic state on D-Bus; no network, no uinput. For working on the applet without a Windows peer |
+| `--probe-uinput` | Create the virtual devices, report, and exit. For diagnosing permissions |
+
+When working on the QML, remember that `plasmawindowed local.mwb` reads
+`~/.local/share/plasma/plasmoids/local.mwb`, **never** the source tree. Always
+`kpackagetool6 --type Plasma/Applet --upgrade plasmoid` first, or you will be
+testing the previously installed code.
+
+Note that `--fake` pins `Configured` to true. Anything that depends on the
+unconfigured state has to be exercised against a real daemon.
+
+## Troubleshooting
+
+**Nothing happens / "connection refused".** PowerToys MWB must be running on
+Windows and the machine must be reachable. Remember the port offset: with the
+default `port = 15100`, the daemon dials **15101**.
+
+**"no security key set".** Set it in the widget's settings. If you set
+`MWB_SECURITY_KEY` instead, note it overrides the wallet.
+
+**The widget shows "service is not running".** `systemctl --user status plasma-mwb.service`,
+and `journalctl --user -u plasma-mwb.service -b` for why.
+
+**Input doesn't inject.** `mwbd --probe-uinput` reports whether the virtual
+devices can be created; failures here are almost always `/dev/uinput`
+permissions.
+
+**Changes to the applet don't appear.** Restart `plasmashell` — see the note
+under Install.
+
+## Known limitations
+
+- **A dead link can still read as "connected."** `RecvPacket` sets no read
+  deadline, so if the peer vanishes without closing the socket, the state can
+  remain `connected` with no traffic flowing. Disconnect and reconnect from the
+  widget to recover.
+- **Wayland only** in practice; developed and used on Plasma 6 / Wayland.
 
 ## Security
 
-MWB's wire protocol encrypts payloads with AES-CBC using a fixed
-(all-zero) IV and a key derived from the shared security key. A fixed IV
-means identical plaintext blocks encrypt to identical ciphertext blocks,
-which leaks structure to a network observer. This is an inherent property
-of the upstream MWB protocol, not something this client can fix
-unilaterally without breaking interoperability with PowerToys MWB on
-Windows. Treat this transport as appropriate for a trusted LAN only —
-never expose it to the open internet or an untrusted network.
+MWB's wire protocol encrypts payloads with AES-CBC using a fixed (all-zero) IV
+and a key derived from the shared security key. A fixed IV means identical
+plaintext blocks encrypt to identical ciphertext blocks, which leaks structure
+to a network observer. This is inherent to the upstream MWB protocol, not
+something this client can fix without breaking interoperability with PowerToys
+on Windows. **Treat this transport as suitable for a trusted LAN only** — never
+expose it to the open internet or an untrusted network.
+
+The security key itself is handled carefully: it is never written to
+`config.toml`, never logged, and never read back into the UI. The settings
+field shows a placeholder when a key is stored, never the value.
+
+## Credits
+
+- **[bketelsen/mwb](https://github.com/bketelsen/mwb)** — the MWB protocol
+  implementation and uinput injection this daemon is derived from. Without it
+  this project would not exist.
+- **[PowerToys Mouse Without Borders](https://github.com/microsoft/PowerToys)** —
+  the Windows side, and the protocol this speaks.
+
+This project was 100% co-authored with **Claude Opus 5**.
 
 ## License
 
