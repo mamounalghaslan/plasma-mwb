@@ -56,8 +56,16 @@ type Handler struct {
 	// ReceiveLoop's goroutine.
 	matrix machineMatrix
 
-	// LocalName is how this daemon appears in the peer's machine matrix. Set
-	// once before the daemon starts and never written again.
+	// LocalName is how this daemon appears in the peer's machine matrix.
+	//
+	// It is seeded before the daemon starts and then re-set from each new
+	// connection's handshake name, because the applet can rename this machine
+	// through SetConfig while the daemon runs.
+	//
+	// Still lock-free: connectLoop writes it immediately before calling
+	// ReceiveLoop, which it calls synchronously, and every read (switchesAt and
+	// handleMatrix, both reached only from HandlePacket) happens inside that
+	// call — one goroutine throughout.
 	LocalName string
 
 	// OnFocus is called when input focus arrives or leaves, on transitions

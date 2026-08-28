@@ -371,6 +371,17 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 			continue
 		}
 
+		// The peer's machine matrix names this daemon by the name it handshook
+		// with, and SetConfig can change that name between connections. Take it
+		// from the connection rather than from start-up config: a stale name
+		// makes matrix.slotOf miss, and switchesAt then silently falls back to
+		// its "any edge switches" heuristic until the daemon is restarted.
+		//
+		// This is the only writer, it runs on this goroutine, and the only
+		// reader (the handler, via ReceiveLoop) runs on this goroutine too, so
+		// the assignment needs no lock.
+		handler.LocalName = conn.LocalName
+
 		backoff.Reset()
 		a.store.Update(func(s *state.Snapshot) {
 			s.Phase = state.Connected
