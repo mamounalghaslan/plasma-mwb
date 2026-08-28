@@ -102,11 +102,9 @@ func run() error {
 
 	store := state.NewStore()
 	if cfg != nil {
-		key, _ := securityKey(cfg)
 		store.Update(func(s *state.Snapshot) {
 			s.Host = cfg.Host
 			s.MachineName = cfg.Name
-			s.Configured = cfg.Host != "" && key != ""
 		})
 	}
 
@@ -123,6 +121,11 @@ func run() error {
 		appCfgPath = ""
 	}
 	a := newApp(appCfgPath, cfg, store)
+	// Seed Configured through the same function SetConfig, SetSecurityKey and
+	// ClearSecurityKey use, so the "host and key" rule has exactly one
+	// implementation. It must run before Export, which snapshots the store to
+	// build the initial property table.
+	a.publishConfigured()
 	svc := mwbdbus.New(store, a)
 	if err := svc.Export(busConn); err != nil {
 		return fmt.Errorf("export D-Bus service (is mwbd already running?): %w", err)

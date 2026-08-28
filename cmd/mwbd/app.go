@@ -216,6 +216,31 @@ func (a *app) Disconnect() error {
 	return nil
 }
 
+// publishConfigured recomputes the Configured property from the current host
+// and whichever key is now resolvable.
+//
+// Every method that can change the answer must call this. SetConfig always did;
+// SetSecurityKey and ClearSecurityKey did not, so the README's own onboarding
+// path — a config.toml with a host but no key yet, then a key set from the
+// widget — left Configured stuck at false: the widget disabled its own
+// Disconnect and "Forget key" buttons and told the user to set a host and key
+// while the daemon was fully connected. Clearing the key had the mirror bug.
+//
+// The key is resolved OUTSIDE store.Update: Update holds its mutex across the
+// callback, and securityKey makes a synchronous D-Bus round trip to KWallet.
+func (a *app) publishConfigured() {
+	cfg, _, _ := a.snapshot()
+	if cfg == nil {
+		// No host at all, so no key can make this configured — and no reason
+		// to ask the wallet.
+		a.store.Update(func(s *state.Snapshot) { s.Configured = false })
+		return
+	}
+	key, _ := securityKey(cfg)
+	configured := cfg.Host != "" && key != ""
+	a.store.Update(func(s *state.Snapshot) { s.Configured = configured })
+}
+
 // SetSecurityKey stores the key and retries the connection with it. A key that
 // was just corrected is almost always followed by the user expecting a
 // connection, so this resets the backoff rather than waiting out the current
@@ -228,6 +253,7 @@ func (a *app) SetSecurityKey(key string) error {
 	if err := w.Write(key); err != nil {
 		return err
 	}
+	a.publishConfigured()
 	return a.Connect()
 }
 
@@ -241,6 +267,9 @@ func (a *app) ClearSecurityKey() error {
 	if err := w.Clear(); err != nil {
 		return err
 	}
+	// Not unconditionally false: MWB_SECURITY_KEY still overrides the wallet,
+	// so a daemon started with one in its environment stays configured.
+	a.publishConfigured()
 	return a.Disconnect()
 }
 
@@ -273,18 +302,16 @@ func (a *app) SetConfig(host, name string) error {
 	if err := config.Save(a.cfgPath, &cfg); err != nil {
 		return err
 	}
-	// Resolved before Update, not inside it: securityKey may reach KWallet over
-	// D-Bus, and that round trip has no business running under the store's lock.
-	// Reading cfg.SecurityKey() directly here was a bug -- it sees only the
-	// environment variable, so a key that lives in the wallet reported
-	// Configured=false and left the widget's Connect button disabled with a
-	// perfectly good key set.
-	key, _ := securityKey(&cfg)
 	a.store.Update(func(s *state.Snapshot) {
 		s.Host = cfg.Host
 		s.MachineName = cfg.Name
-		s.Configured = cfg.Host != "" && key != ""
 	})
+	// Configured depends on the key as well as the host, and the key may live
+	// in the wallet, so it goes through the one function that knows both rules.
+	// Reading cfg.SecurityKey() here was a bug -- it sees only the environment
+	// variable, so a key that lives in the wallet reported Configured=false and
+	// left the widget's Connect button disabled with a perfectly good key set.
+	a.publishConfigured()
 	// Tear down any live connection to the OLD host so connectLoop redials
 	// with the new config instead of continuing to talk to the stale peer.
 	a.closeConn()

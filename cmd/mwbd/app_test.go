@@ -319,3 +319,43 @@ func TestAdoptAcceptsWhenNothingChanged(t *testing.T) {
 		t.Errorf("a.conn = %v, want the adopted connection", stored)
 	}
 }
+
+// TestPublishConfiguredWithoutAConfig: with no config there is no host, so
+// nothing can be configured — and there is no reason to ask KWallet either.
+func TestPublishConfiguredWithoutAConfig(t *testing.T) {
+	store := state.NewStore()
+	store.Update(func(s *state.Snapshot) { s.Configured = true })
+	a := newApp("", nil, store)
+
+	a.publishConfigured()
+
+	if store.Get().Configured {
+		t.Error("Configured = true with no config at all, want false")
+	}
+}
+
+// TestPublishConfiguredNeedsAHostAndAKey covers the rule itself. It is the
+// single implementation behind SetConfig, SetSecurityKey and ClearSecurityKey,
+// the last two of which used to leave Configured untouched: a key set from the
+// widget onto an already-hosted config left the applet insisting the user had
+// not configured anything while the daemon was connected.
+//
+// MWB_SECURITY_KEY is set so the key resolves from the environment: the test
+// must not depend on — or write to — the developer's real wallet.
+func TestPublishConfiguredNeedsAHostAndAKey(t *testing.T) {
+	t.Setenv("MWB_SECURITY_KEY", "placeholder")
+
+	store := state.NewStore()
+	a := newApp("", &config.Config{Host: "10.0.0.5", Name: "linux"}, store)
+	a.publishConfigured()
+	if !store.Get().Configured {
+		t.Error("Configured = false with both a host and a key, want true")
+	}
+
+	noHost := state.NewStore()
+	b := newApp("", &config.Config{Name: "linux"}, noHost)
+	b.publishConfigured()
+	if noHost.Get().Configured {
+		t.Error("Configured = true with a key but no host, want false")
+	}
+}
