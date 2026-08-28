@@ -2,6 +2,7 @@
 package main
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/config"
@@ -28,5 +29,19 @@ func TestLocalNameSurvivesANilConfig(t *testing.T) {
 func TestLocalNameUsesTheConfiguredName(t *testing.T) {
 	if got := localName(&config.Config{Name: "linux-box"}); got != "linux-box" {
 		t.Errorf("localName = %q, want %q", got, "linux-box")
+	}
+}
+
+// TestCloseMessageIsNeverEmpty guards the applet's error rendering. Phase=error
+// with LastError="" gives a tray icon demanding attention with an empty tooltip
+// and a popup that says "Status: Error" and nothing else — which is what a
+// clean remote close produced, since ReceiveLoop reports both EOF and ByeBye as
+// a nil error.
+func TestCloseMessageIsNeverEmpty(t *testing.T) {
+	if got := closeMessage(nil); got == "" {
+		t.Error("closeMessage(nil) = \"\", want a description of the clean close")
+	}
+	if got := closeMessage(errors.New("connection reset by peer")); got != "connection reset by peer" {
+		t.Errorf("closeMessage = %q, want the underlying error text", got)
 	}
 }

@@ -261,6 +261,21 @@ func probeUinput() error {
 	return nil
 }
 
+// closeMessage describes why the receive loop ended, for LastError.
+//
+// It is never empty. ReceiveLoop returns nil for the two clean endings — EOF
+// and ByeBye — which is what happens every time Windows shuts down or PowerToys
+// is quit, and those used to publish Phase=error with LastError="": the tray
+// asked for attention with an empty tooltip, and the popup showed "Status:
+// Error" above an error label hidden for being blank. The phase stays error
+// because the daemon is still retrying; only the explanation was missing.
+func closeMessage(err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	return "the remote machine closed the connection"
+}
+
 // connectLoop keeps the daemon connected while enabled, backing off on failure.
 func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 	backoff := supervisor.NewBackoff()
@@ -369,10 +384,11 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 		_ = conn.Close()
 		a.setConn(nil) // the daemon may be shutting down; the bool is moot here
 
-		msg := ""
+		msg := closeMessage(loopErr)
 		if loopErr != nil {
-			msg = loopErr.Error()
 			slog.Error("receive loop ended", "err", loopErr)
+		} else {
+			slog.Info("receive loop ended cleanly", "reason", msg)
 		}
 
 		if ctx.Err() != nil {
