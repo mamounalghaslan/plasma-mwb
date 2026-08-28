@@ -83,7 +83,9 @@ func Load(path string) (*Config, error) {
 }
 
 // Save writes the configuration, creating the directory if needed. It never
-// writes the security key, which lives only in the environment.
+// writes the security key: Config has no field for it. The key lives in
+// KWallet, or in MWB_SECURITY_KEY for a headless run, and never in a file this
+// function could serialize.
 func Save(path string, c *Config) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create config dir: %w", err)

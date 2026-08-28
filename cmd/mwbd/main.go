@@ -136,7 +136,7 @@ func run() error {
 
 	if cfg != nil {
 		if _, err := securityKey(cfg); err != nil {
-			slog.Warn("no security key available yet; the handshake will fail until one is set", "err", err)
+			slog.Warn("security key unavailable; the handshake will fail until this is resolved", "err", err)
 		}
 	}
 
