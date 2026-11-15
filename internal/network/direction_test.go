@@ -4,9 +4,14 @@
 package network
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"math"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/capture"
@@ -326,9 +331,13 @@ func TestReturnIgnoresOtherEdges(t *testing.T) {
 	h.wantChanges(t, DirHereRemote)
 }
 
-func TestDisabledReturnsLocalAndReEnables(t *testing.T) {
+// TestDisabledDoesNotRelease is scenario 2 with the backend disabling the
+// session while we drive the peer: the capture is already over, so there is
+// nothing to Release, but the session must be armed again, exactly once.
+func TestDisabledDoesNotRelease(t *testing.T) {
 	h := newDirHarness(originZone, input.EdgeRight)
 	h.m.OnActivated(1, 1925, 300)
+	h.feed(t, ei.Event{Kind: ei.Key, Key: uint32(input.KEY_A), Pressed: true})
 	h.m.OnDisabled()
 
 	h.wantDir(t, DirLocal)
@@ -336,12 +345,27 @@ func TestDisabledReturnsLocalAndReEnables(t *testing.T) {
 	if h.hideMice() != 1 {
 		t.Errorf("sent %d HideMouse, want 1", h.hideMice())
 	}
+	if last := h.peer.sent[len(h.peer.sent)-1]; last.Type != protocol.HideMouse {
+		t.Errorf("last packet %v, want HideMouse after the key-up", last.Type)
+	}
+	if prev := h.peer.sent[len(h.peer.sent)-2]; prev.Type != protocol.Keyboard || prev.Keyboard.DwFlags&protocol.LLKHF_UP == 0 {
+		t.Errorf("packet before HideMouse = %v flags %#x, want the held key's release", prev.Type, prev.Keyboard.DwFlags)
+	}
+	if r := h.cap.releases(); len(r) != 0 {
+		t.Errorf("released %+v after Disabled; the capture is already over", r)
+	}
 	h.wantOps(t, "enable")
 }
 
-func TestDeactivatedReturnsLocal(t *testing.T) {
+// TestDeactivatedReturnsWithoutEnable is scenario 2 as KWin 6.8 delivers
+// Meta+Shift+Escape: StopEmulating, then Deactivated (not Disabled). The
+// session stays enabled, so neither Release nor Enable is called, and the
+// next crossing captures again.
+func TestDeactivatedReturnsWithoutEnable(t *testing.T) {
 	h := newDirHarness(originZone, input.EdgeRight)
+	h.feed(t, startEmulating(1))
 	h.m.OnActivated(1, 1925, 300)
+	h.feed(t, ei.Event{Kind: ei.StopEmulating})
 	h.m.OnDeactivated(1)
 
 	h.wantDir(t, DirLocal)
@@ -350,6 +374,10 @@ func TestDeactivatedReturnsLocal(t *testing.T) {
 		t.Errorf("sent %d HideMouse, want 1", h.hideMice())
 	}
 	h.wantOps(t)
+
+	h.feed(t, startEmulating(2))
+	h.m.OnActivated(2, 1925, 300)
+	h.wantDir(t, DirHereRemote)
 }
 
 func TestPeerInputWhileHereRemoteHandsOver(t *testing.T) {
@@ -951,4 +979,224 @@ func TestStaleDeactivatedIgnoredWhileHereRemote(t *testing.T) {
 
 	h.m.OnDeactivated(77)
 	h.wantDir(t, DirLocal)
+}
+
+// seqCapture and seqMouse write capture calls and injected moves into one
+// log, so a test can check the order across the two.
+type seqCapture struct {
+	inner CaptureControl
+	log   *[]string
+}
+
+func (s seqCapture) Enable() error {
+	*s.log = append(*s.log, "enable")
+	return s.inner.Enable()
+}
+
+func (s seqCapture) Disable() error {
+	*s.log = append(*s.log, "disable")
+	return s.inner.Disable()
+}
+
+func (s seqCapture) Release(id uint32, x, y float64) error {
+	*s.log = append(*s.log, "release")
+	return s.inner.Release(id, x, y)
+}
+
+type seqMouse struct {
+	MouseDevice
+	log *[]string
+}
+
+func (s seqMouse) MoveTo(x, y int32) error {
+	*s.log = append(*s.log, fmt.Sprintf("move(%d,%d)", x, y))
+	return s.MouseDevice.MoveTo(x, y)
+}
+
+// TestWindowsTakeoverMapsEntryPoint is scenario 4: the Windows user reached
+// their own edge while we drove them, and Windows' first Mouse packet to us
+// carries the point it chose. OnPeerInput has no coordinates, so the capture
+// is released at our own return point; the packet, injected right after, then
+// puts the pointer where Windows chose. Windows has already switched, so its
+// cursor must stay visible: no HideMouse.
+func TestWindowsTakeoverMapsEntryPoint(t *testing.T) {
+	hd, dh, dev, dirs := handlerWithMachine(t)
+	var seq []string
+	dh.m.Capture = seqCapture{inner: dh.cap, log: &seq}
+	hd.Mouse = seqMouse{MouseDevice: dev, log: &seq}
+	dh.m.OnActivated(1, 1925, 300)
+	dh.feed(t, motion(-40, 25))
+	_, cy := dh.m.Ctrl.Position()
+
+	const px, py = 1200, 41000 // where Windows put our pointer, normalized
+	hd.HandlePacket(mouseTo(4242, px, py))
+
+	wx, wy := hd.currentMapper().MapAbsolute(px, py)
+	want := []string{"release", "disable", fmt.Sprintf("move(%d,%d)", wx, wy)}
+	if !reflect.DeepEqual(seq, want) {
+		t.Fatalf("calls = %v, want %v", seq, want)
+	}
+	wantRelease(t, dh.cap.calls[0], 1, 1918, float64(cy)*1080/65535)
+	if dh.hideMice() != 0 {
+		t.Error("sent HideMouse on a Windows takeover")
+	}
+	if got := hd.Machine().Dir(); got != DirRemoteHere {
+		t.Errorf("Dir() = %v, want remote-here", got)
+	}
+	if !reflect.DeepEqual(*dirs, []Direction{DirHereRemote, DirRemoteHere}) {
+		t.Errorf("OnDirection calls = %v", *dirs)
+	}
+}
+
+// TestActivationWithHeldButtonIsNotReplayed is scenario 5. KWin 6.7.x can
+// activate the barrier mid-drag, so the press happened before the capture and
+// ei only ever shows its release. The release is forwarded (Windows tolerates
+// an unmatched up) and no press is made up for it; anything Windows did see
+// pressed is released on the way home.
+func TestActivationWithHeldButtonIsNotReplayed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, h *dirHarness)
+	}{
+		{"up after Activated", func(t *testing.T, h *dirHarness) {
+			h.feed(t, startEmulating(1))
+			h.m.OnActivated(1, 1925, 300)
+			h.feed(t, button(input.BTN_LEFT, false))
+		}},
+		{"up buffered before Activated", func(t *testing.T, h *dirHarness) {
+			h.feed(t, startEmulating(1), button(input.BTN_LEFT, false))
+			h.m.OnActivated(1, 1925, 300)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDirHarness(originZone, input.EdgeRight)
+			tc.run(t, h)
+			h.wantDir(t, DirHereRemote)
+			if len(h.peer.sent) != 2 || h.peer.sent[0].Mouse.DwFlags != protocol.WM_MOUSEMOVE ||
+				h.peer.sent[1].Mouse.DwFlags != protocol.WM_LBUTTONUP {
+				t.Fatalf("sent %d packets, want the entry move then the unmatched up", len(h.peer.sent))
+			}
+
+			h.feed(t, button(input.BTN_RIGHT, true))
+			pushTo(t, h, -5000, 0)
+			h.wantDir(t, DirLocal)
+			n := len(h.peer.sent)
+			if h.peer.sent[n-2].Mouse.DwFlags != protocol.WM_RBUTTONUP || h.peer.sent[n-1].Type != protocol.HideMouse {
+				t.Errorf("return ended with flags %#x then %v, want the right button's up then HideMouse",
+					h.peer.sent[n-2].Mouse.DwFlags, h.peer.sent[n-1].Type)
+			}
+			for i, p := range h.peer.sent {
+				if p.Type == protocol.Mouse && p.Mouse.DwFlags == protocol.WM_LBUTTONDOWN {
+					t.Errorf("packet %d is a synthesized left press", i)
+				}
+			}
+		})
+	}
+}
+
+// TestActivationPositionClamped is scenario 6: KWin reports the activation
+// position plus the crossing delta, so it can lie far outside the zone. The
+// entry point comes from the position clamped into the zone: never negative,
+// never beyond it.
+func TestActivationPositionClamped(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		x, y  float64
+		wantY int32
+	}{
+		{"far right, above", 9000, -50, 0},
+		{"far right, below", 9000, 5000, 1079 * 65535 / 1080},
+		{"far left, far above", -9000, -9000, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDirHarness(originZone, input.EdgeRight)
+			h.m.OnActivated(1, tc.x, tc.y)
+			h.wantDir(t, DirHereRemote)
+
+			p := h.peer.sent[0]
+			wx, _ := zoneMapper(originZone).SwitchPoint(input.EdgeRight, 0, tc.wantY)
+			if p.Mouse.X != wx || p.Mouse.Y != tc.wantY {
+				t.Errorf("entry at (%d, %d), want (%d, %d)", p.Mouse.X, p.Mouse.Y, wx, tc.wantY)
+			}
+			if p.Mouse.Y < 0 || p.Mouse.Y > absMax || p.Mouse.X < 0 || p.Mouse.X > absMax {
+				t.Errorf("entry (%d, %d) outside 0..%d", p.Mouse.X, p.Mouse.Y, absMax)
+			}
+		})
+	}
+}
+
+// recordLogs routes slog to a recorder for the rest of the test.
+func recordLogs(t *testing.T) *logRecorder {
+	t.Helper()
+	r := &logRecorder{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(r))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return r
+}
+
+// logRecorder keeps the messages logged at Info or above.
+type logRecorder struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (r *logRecorder) Enabled(_ context.Context, l slog.Level) bool { return l >= slog.LevelInfo }
+
+func (r *logRecorder) Handle(_ context.Context, rec slog.Record) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.msgs = append(r.msgs, rec.Message)
+	return nil
+}
+
+func (r *logRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
+func (r *logRecorder) WithGroup(string) slog.Handler      { return r }
+
+func (r *logRecorder) lines() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.msgs...)
+}
+
+func nextMachineFrom(src uint32) *protocol.Packet {
+	pkt := &protocol.Packet{Type: protocol.NextMachine, Src: src, Des: 4242}
+	pkt.Mouse.WheelDelta = int32(4242)
+	return pkt
+}
+
+// TestNextMachineFromPeerLogsOnce is scenario 10: with "Move mouse relatively"
+// on, the Windows machine we drive asks us to switch (NextMachine) instead of
+// switching itself. Out of scope for v1: one Info line per connection with a
+// hint, the direction left alone, nothing sent back.
+func TestNextMachineFromPeerLogsOnce(t *testing.T) {
+	hd, dh, dev, dirs := handlerWithMachine(t)
+	logs := recordLogs(t)
+	dh.m.OnActivated(1, 1925, 300)
+	sent := len(dh.peer.sent)
+
+	hd.HandlePacket(nextMachineFrom(peerID))
+	hd.HandlePacket(nextMachineFrom(peerID))
+
+	lines := logs.lines()
+	if len(lines) != 1 || !strings.Contains(lines[0], "relatively") {
+		t.Fatalf("logged %q, want one line with the relative-mode hint", lines)
+	}
+	if got := hd.Machine().Dir(); got != DirHereRemote {
+		t.Errorf("Dir() = %v, want here-remote", got)
+	}
+	if !reflect.DeepEqual(*dirs, []Direction{DirHereRemote}) {
+		t.Errorf("OnDirection calls = %v", *dirs)
+	}
+	if len(dh.peer.sent) != sent || len(dev.MouseMoves) != 0 {
+		t.Errorf("acted on NextMachine: %d packets sent, %d moves injected", len(dh.peer.sent)-sent, len(dev.MouseMoves))
+	}
+	dh.wantOps(t)
+
+	// A new connection logs it again.
+	hd.peerLost()
+	hd.HandlePacket(nextMachineFrom(peerID))
+	if n := len(logs.lines()); n != 2 {
+		t.Errorf("logged %d lines after a reconnect, want 2", n)
+	}
 }

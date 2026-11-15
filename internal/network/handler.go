@@ -103,6 +103,10 @@ type Handler struct {
 	now func() time.Time
 
 	logged int // raw-coordinate samples logged this process
+
+	// nextMachineNoted is set once this connection's NextMachine hint has
+	// been logged; peerLost clears it.
+	nextMachineNoted bool
 }
 
 // PeerConn is the part of *Conn the handler needs in order to talk back.
@@ -223,6 +227,8 @@ func (h *Handler) handlePacket(pkt *protocol.Packet) {
 			}
 			h.machine().OnPeerInput()
 		}
+	case protocol.NextMachine:
+		h.nextMachineFromPeer(pkt)
 	case protocol.Hello, protocol.Awake, protocol.HandshakeAck:
 		// expected control packets — ignore silently
 	default:
@@ -271,7 +277,25 @@ func (h *Handler) HasFocus() bool { return h.machine().HasFocus() }
 func (h *Handler) peerLost() {
 	h.seq.Lock()
 	defer h.seq.Unlock()
+	h.nextMachineNoted = false
 	h.machine().OnPeerLost()
+}
+
+// nextMachineFromPeer handles a NextMachine the peer sent us. MWB's controlled
+// machine sends it to its controller when "Move mouse relatively" is on: it
+// only sees deltas, so it asks the controller to switch rather than switching
+// itself. This machine always sends absolute positions and decides the return
+// itself, so relative mode on the peer is unsupported. The request is
+// ignored: the direction stays as it is and nothing is sent back. It is
+// logged once per connection, not per packet, with the fix.
+func (h *Handler) nextMachineFromPeer(pkt *protocol.Packet) {
+	if h.nextMachineNoted {
+		slog.Debug("ignoring NextMachine from the peer", "src", pkt.Src)
+		return
+	}
+	h.nextMachineNoted = true
+	slog.Info(`the peer asked this machine to switch (NextMachine), which it does when "Move mouse relatively" is on; ignoring it. Turn that setting off in Mouse Without Borders on the peer`,
+		"src", pkt.Src, "direction", h.machine().Dir())
 }
 
 func (h *Handler) clock() time.Time {
