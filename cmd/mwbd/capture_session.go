@@ -390,6 +390,23 @@ func deliver(m *network.Machine, sig capture.Signal) {
 func (r *captureRunner) rearm(ctx context.Context, a *armedSession, p capturePeer, override, why string) bool {
 	slog.Info("re-arming reverse control", "why", why)
 	r.h.Do(func() {
+		// First feed the Machine what is already queued, as teardown does:
+		// an Activated left in the queue would otherwise arrive after the
+		// OnArmed below has wiped the Machine's memory of releasing it, and
+		// be entered. Unless we are already driving the peer, the
+		// Controller's peer is detached for the drain, so a capture that
+		// began on the old barrier is refused (released once, inside the
+		// edge) rather than entered and immediately left again. Local and
+		// RemoteHere send nothing to the peer while draining, so the nil
+		// peer is never dereferenced.
+		if r.m.Dir() == network.DirHereRemote {
+			r.drain(a)
+		} else {
+			peer := a.ctrl.Peer
+			a.ctrl.Peer = nil
+			r.drain(a)
+			a.ctrl.Peer = peer
+		}
 		// RemoteHere is already disarmed and must stay so; anything else
 		// ends a capture in progress (releasing the pointer) and disables.
 		if r.m.Dir() != network.DirRemoteHere {
@@ -460,18 +477,18 @@ func (r *captureRunner) teardown(a *armedSession, final finalStep) {
 	}
 }
 
-// drain feeds already-queued signals and events to the Machine without
+// drain feeds already-queued events and signals to the Machine without
 // blocking. Call it inside Do.
+//
+// The ei queue goes first: KWin sends StartEmulating ahead of the portal's
+// Activated for the same capture, and the Machine relies on that order (a
+// StartEmulating seen after its own Activated would make it forget it had
+// already released that capture). Picking between the two queues at random,
+// as a select would, could release a capture twice.
 func (r *captureRunner) drain(a *armedSession) {
-	sigs, evs := a.sess.Signals(), a.events
-	for n := 0; n < maxDrain && (sigs != nil || evs != nil); n++ {
+	n := 0
+	for evs := a.events; evs != nil && n < maxDrain; n++ {
 		select {
-		case sig, ok := <-sigs:
-			if !ok {
-				sigs = nil
-				continue
-			}
-			deliver(r.m, sig)
 		case ev, ok := <-evs:
 			if !ok {
 				evs = nil
@@ -479,7 +496,19 @@ func (r *captureRunner) drain(a *armedSession) {
 			}
 			_ = r.m.OnCaptureEvent(ev)
 		default:
-			return
+			evs = nil
+		}
+	}
+	for sigs := a.sess.Signals(); sigs != nil && n < maxDrain; n++ {
+		select {
+		case sig, ok := <-sigs:
+			if !ok {
+				sigs = nil
+				continue
+			}
+			deliver(r.m, sig)
+		default:
+			sigs = nil
 		}
 	}
 }

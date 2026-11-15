@@ -203,6 +203,7 @@ func newHarness(t *testing.T, cfg *config.Config, sessions ...*fakeSession) *har
 	}()
 
 	x.app = newApp(x.path, cfg, x.store)
+	x.app.after = x.timers.after
 	deps := captureDeps{
 		probeDeps: probeDeps{
 			open: func(_ context.Context, token string) (capture.Session, error) {
@@ -915,5 +916,161 @@ func TestRunnerReenableBackoffResetsAfterRearm(t *testing.T) {
 	want := []time.Duration{captureRetryBase, 2 * captureRetryBase, captureRetryBase}
 	if fmt.Sprint(durs) != fmt.Sprint(want) {
 		t.Errorf("re-enable delays = %v, want %v", durs, want)
+	}
+}
+
+// wedgedConn is a connection whose writer is stuck: every send blocks until
+// the socket is closed, as when the peer stops reading and the kernel buffer
+// is full.
+type wedgedConn struct {
+	mu     sync.Mutex
+	trace  []string
+	closed chan struct{}
+	once   sync.Once
+	poke   func()
+}
+
+func newWedgedConn(poke func()) *wedgedConn {
+	return &wedgedConn{closed: make(chan struct{}), poke: poke}
+}
+
+func (c *wedgedConn) SendPacket(p *protocol.Packet) error {
+	c.mu.Lock()
+	c.trace = append(c.trace, typeName(p.Type))
+	c.mu.Unlock()
+	if c.poke != nil {
+		c.poke()
+	}
+	<-c.closed
+	return errors.New("use of closed network connection")
+}
+func (c *wedgedConn) LocalMachineID() uint32 { return testLocalID }
+func (c *wedgedConn) Close() error {
+	c.mu.Lock()
+	c.trace = append(c.trace, "close")
+	c.mu.Unlock()
+	c.once.Do(func() { close(c.closed) })
+	if c.poke != nil {
+		c.poke()
+	}
+	return nil
+}
+func (c *wedgedConn) order() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.trace...)
+}
+
+// With the capture wait timed out because the handler is wedged, the ByeBye
+// must not stand between shutdown and the close: the close is what frees the
+// stuck writer.
+func TestShutdownClosesAWedgedConnAfterTheCaptureWaitTimesOut(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	s := x.current()
+	conn := newWedgedConn(x.nudge)
+	if !x.app.adopt(conn, 0) {
+		t.Fatal("adopt refused the connection")
+	}
+	x.r.connected(capturePeer{conn: conn, local: "linux", remote: "WINPC", remoteID: testRemoteID})
+	x.waitCalls(s, "Enable", 1)
+
+	// The handler's lock stands in for a ReceiveLoop stuck in a send.
+	x.h.Do(func() {
+		go x.app.closeOnCancel(x.ctx)
+		x.cancel()
+		x.waitUntil("the capture wait", func() bool { return x.timers.count() == 1 })
+		x.timers.fire(0) // the capture teardown took too long
+		x.waitUntil("the ByeBye wait", func() bool { return x.timers.count() == 2 })
+		x.timers.fire(1) // and the ByeBye is stuck behind the wedged writer
+		x.waitUntil("the close", func() bool { return has(conn.order(), "close") })
+	})
+	// The abandoned ByeBye may still be attempted after the close; on a
+	// closed socket that fails without writing, which is all this path
+	// promises. The ordered path is TestShutdownTearsDownCaptureBeforeByeBye.
+}
+
+// Without reverse control a wedged heartbeat writer must not hang shutdown
+// either.
+func TestShutdownClosesAWedgedConnWithoutCapture(t *testing.T) {
+	timers := &fakeTimers{}
+	poke := make(chan struct{}, 1)
+	nudge := func() {
+		select {
+		case poke <- struct{}{}:
+		default:
+		}
+	}
+	timers.poke = nudge
+	a := newApp("", &config.Config{Host: "10.0.0.5", Port: 15100}, state.NewStore())
+	a.after = timers.after
+	conn := newWedgedConn(nudge)
+	if !a.adopt(conn, 0) {
+		t.Fatal("adopt refused the connection")
+	}
+	go func() { _ = conn.SendPacket(&protocol.Packet{Type: protocol.HeartbeatEx}) }() // the wedged writer
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go a.closeOnCancel(ctx)
+	cancel()
+	deadline := time.After(5 * time.Second)
+	for timers.count() < 1 {
+		select {
+		case <-poke:
+		case <-deadline:
+			t.Fatal("shutdown never started waiting for the ByeBye")
+		}
+	}
+	timers.fire(0)
+	select {
+	case <-conn.closed:
+	case <-deadline:
+		t.Fatalf("connection never closed: %v", conn.order())
+	}
+}
+
+// A capture that started on the old barrier and is still queued when the
+// layout changes must not drive the peer through the moved barrier: the
+// re-arm feeds it to the machine first, which releases it once, and the
+// fresh arm must not forget that.
+func TestRunnerRearmDrainsQueuedCaptureFirst(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	s := x.current()
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+
+	// Queue all three while holding the handler, so nothing is handled
+	// before everything is queued. Activated sits behind ZonesChanged on the
+	// portal queue. The pump picks either queue first, which covers both
+	// cases: StartEmulating handled before the re-arm (the capture is
+	// already held when the barrier moves), or drained by it. Either way the
+	// capture must be released once and never entered.
+	x.h.Do(func() {
+		s.signals <- capture.Signal{Kind: capture.ZonesChanged}
+		x.ei.events <- ei.Event{Kind: ei.StartEmulating, Sequence: 7}
+		s.signals <- capture.Signal{Kind: capture.Activated, ActivationID: 7, X: 1925, Y: 540}
+	})
+	x.waitCalls(s, "Enable", 2)
+	x.waitUntil("the queue to empty", func() bool { return len(s.signals) == 0 && len(x.ei.events) == 0 })
+	// One more round trip through the pump, so anything it read is handled.
+	s.signals <- capture.Signal{Kind: capture.ZonesChanged}
+	x.waitCalls(s, "Enable", 3)
+
+	x.h.Do(func() {
+		if d := x.m.Dir(); d != network.DirLocal {
+			t.Errorf("Dir() = %v after the re-arm, want local", d)
+		}
+	})
+	if n := count(s.log(), "Release(7, "); n != 1 {
+		t.Errorf("activation 7 released %d times, want 1: %v", n, s.log())
+	}
+	if pk := x.peer.packets(); len(pk) != 0 {
+		t.Errorf("the stale capture drove the peer: %d packets, first type %v", len(pk), pk[0].Type)
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	for _, d := range x.dirs {
+		if d == network.DirHereRemote {
+			t.Errorf("entered the peer: directions %v", x.dirs)
+		}
 	}
 }

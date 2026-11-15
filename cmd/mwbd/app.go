@@ -54,6 +54,9 @@ type app struct {
 
 	store *state.Store
 	kick  chan struct{}
+
+	// after is time.After; tests substitute a fake clock.
+	after func(time.Duration) <-chan time.Time
 }
 
 func newApp(cfgPath string, cfg *config.Config, store *state.Store) *app {
@@ -63,6 +66,7 @@ func newApp(cfgPath string, cfg *config.Config, store *state.Store) *app {
 		enabled: cfg != nil && cfg.ConnectOnStart(),
 		store:   store,
 		kick:    make(chan struct{}, 1),
+		after:   time.After,
 	}
 }
 
@@ -94,7 +98,7 @@ func (a *app) shutdown() {
 	a.conn = nil
 	a.mu.Unlock()
 	if conn != nil {
-		sayByeBye(conn)
+		a.sayByeBye(conn)
 		_ = conn.Close()
 	}
 }
@@ -112,15 +116,34 @@ func (a *app) closeOnCancel(ctx context.Context) {
 	a.shutdown()
 }
 
+// byeByeWait bounds how long shutdown waits for the ByeBye to go out.
+const byeByeWait = 500 * time.Millisecond
+
 // sayByeBye sends MWB's ByeBye (broadcast) on c if it can carry packets.
-func sayByeBye(c io.Closer) {
+//
+// It must never stand between shutdown and the close. A writer wedged in a
+// send (the peer stopped reading, and there is no write deadline) holds the
+// connection's send lock, so the ByeBye would queue behind it forever, and
+// only closing the socket frees that writer. So the ByeBye is sent from its
+// own goroutine and given byeByeWait; the caller closes either way, which
+// also ends a ByeBye still stuck.
+func (a *app) sayByeBye(c io.Closer) {
 	p, ok := c.(network.PeerConn)
 	if !ok {
 		return
 	}
-	pkt := &protocol.Packet{Type: protocol.ByeBye, Src: p.LocalMachineID(), Des: protocol.IDAll}
-	if err := p.SendPacket(pkt); err != nil {
-		slog.Debug("ByeBye not sent; the link is already down", "err", err)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pkt := &protocol.Packet{Type: protocol.ByeBye, Src: p.LocalMachineID(), Des: protocol.IDAll}
+		if err := p.SendPacket(pkt); err != nil {
+			slog.Debug("ByeBye not sent; the link is already down", "err", err)
+		}
+	}()
+	select {
+	case <-done:
+	case <-a.after(byeByeWait):
+		slog.Warn("ByeBye did not go out in time; closing the connection anyway")
 	}
 }
 
