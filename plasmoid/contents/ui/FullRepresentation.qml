@@ -88,6 +88,48 @@ ColumnLayout {
         }
     }
 
+    // The focus dot has three states. Colours come from the theme, never hex:
+    // positive (green) when Windows drives this machine, the highlight colour
+    // when this machine drives Windows, and the neutral disabled colour when
+    // each machine has its own input.
+    readonly property color focusColor: {
+        switch (daemon.direction) {
+        case "remote-here": return Kirigami.Theme.positiveTextColor;
+        case "here-remote": return Kirigami.Theme.highlightColor;
+        default:            return Kirigami.Theme.disabledTextColor;
+        }
+    }
+
+    readonly property string focusText: {
+        switch (daemon.direction) {
+        case "remote-here": return i18n("Here");
+        case "here-remote": return i18n("Windows");
+        default:
+            return daemon.remoteName.length > 0
+                ? i18n("Here / %1", daemon.remoteName)
+                : i18n("Each");
+        }
+    }
+
+    // A short action for the failures the user can do something about. These
+    // match on the messages mwbd publishes for reverse control (all prefixed
+    // "capture:"); anything else gets no hint rather than a wrong one.
+    function errorHint(err) {
+        if (!err.startsWith("capture:")) {
+            return "";
+        }
+        if (err.indexOf("permission denied") >= 0) {
+            return i18n("Allow input capture in the portal dialog, or turn the option off");
+        }
+        if (err.indexOf("set control_edge") >= 0 || err.indexOf("edge is shared") >= 0) {
+            return i18n("Set control_edge in config.toml");
+        }
+        if (err.indexOf("portal unavailable") >= 0) {
+            return i18n("Requires Plasma 6.1 or newer on Wayland");
+        }
+        return "";
+    }
+
     // ---- Service missing: say so, offer a hint, offer nothing else. ----
     PlasmaExtras.PlaceholderMessage {
         Layout.fillWidth: true
@@ -144,15 +186,15 @@ ColumnLayout {
                 height: width
                 radius: width / 2
                 Layout.alignment: Qt.AlignVCenter
-                color: full.daemon.hasFocus
-                    ? Kirigami.Theme.positiveTextColor
-                    : Kirigami.Theme.disabledTextColor
+                color: full.focusColor
             }
 
             PlasmaComponents.Label {
+                elide: Text.ElideRight
+                Layout.maximumWidth: Kirigami.Units.gridUnit * 8
                 font: Kirigami.Theme.smallFont
                 opacity: 0.7
-                text: full.daemon.hasFocus ? i18n("Here") : i18n("Remote")
+                text: full.focusText
             }
         }
     }
@@ -163,7 +205,12 @@ ColumnLayout {
         Layout.fillWidth: true
         visible: full.daemon.running && full.daemon.lastError.length > 0
         type: Kirigami.MessageType.Error
-        text: full.daemon.lastError
+        text: {
+            const hint = full.errorHint(full.daemon.lastError);
+            return hint.length > 0
+                ? full.daemon.lastError + "\n" + hint
+                : full.daemon.lastError;
+        }
     }
 
     Kirigami.InlineMessage {
