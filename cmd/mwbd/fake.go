@@ -3,9 +3,11 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"time"
 
+	"github.com/mamounalghaslan/plasma-mwb/internal/capture"
 	"github.com/mamounalghaslan/plasma-mwb/internal/state"
 )
 
@@ -13,8 +15,10 @@ import (
 // shows one per lap, so every action hint in the applet gets seen.
 var fakeCaptureErrors = []string{
 	captureDeniedMsg,
-	"capture: cannot tell which edge leads to DESKTOP-FAKE; set control_edge",
-	"capture: open the input capture session: capture: InputCapture portal unavailable: no such interface",
+	captureNoEdgePrefix + "DESKTOP-FAKE; set control_edge",
+	capturePortalMissingMsg,
+	captureFailure("place the barrier", fmt.Errorf("%w: 2 outputs reach the right edge", capture.ErrNoOuterEdge)),
+	captureLostMsg,
 }
 
 // fakeTimeline is one lap of synthetic state: connected, the three

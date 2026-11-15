@@ -16,7 +16,9 @@
 //	  pump:    ei events and portal signals -> Machine, inside Handler.Do;
 //	           ZonesChanged / display change / layout change -> re-arm;
 //	           Disabled while idle -> Enable again after a back-off;
-//	           ei or portal gone -> tear down, rebuild after a back-off
+//	           ei or portal gone -> tear down (the pointer comes home), set
+//	           LastError, rebuild after a back-off; a failed rebuild is
+//	           retried with a growing back-off, except a consent refusal
 //	shutdown (root ctx)          -> stop as below while the connection is still
 //	                                up, then ByeBye, then close the socket
 //	disconnected                 -> stop: drain queued signals and events into
@@ -71,7 +73,15 @@ const (
 	// holds it until the socket is closed.
 	captureShutdownWait = 3 * time.Second
 
-	captureDeniedMsg = "capture: permission denied in the portal dialog"
+	// The LastError messages the applet gives a hint for. It matches them
+	// exactly, or by these prefixes, so keep FullRepresentation.qml in step.
+	captureDeniedMsg        = "capture: permission denied in the portal dialog"
+	capturePortalMissingMsg = "capture: input capture portal not available (Plasma 6.1+ on Wayland)"
+	captureNoEdgePrefix     = "capture: cannot tell which edge leads to "
+	captureSharedEdgePrefix = "capture: place the barrier: edge is shared with another output"
+
+	// captureLostMsg stands while a session that died is being rebuilt.
+	captureLostMsg = "capture: the input capture session ended; opening a new one"
 )
 
 // captureDeps is the seam between the runner and the real portal, ei stack

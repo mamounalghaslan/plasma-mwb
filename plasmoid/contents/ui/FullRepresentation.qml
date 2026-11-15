@@ -112,19 +112,21 @@ ColumnLayout {
     }
 
     // A short action for the failures the user can do something about. These
-    // match on the messages mwbd publishes for reverse control (all prefixed
-    // "capture:"); anything else gets no hint rather than a wrong one.
+    // match the messages mwbd publishes for reverse control exactly, or by a
+    // prefix only that message has (the strings are constants in
+    // cmd/mwbd/capture.go, and a test there checks they appear here).
+    // Anything else gets no hint rather than a wrong one: an unrelated error
+    // that merely contains "permission denied" must not send the user to the
+    // portal dialog.
     function errorHint(err) {
-        if (!err.startsWith("capture:")) {
-            return "";
-        }
-        if (err.indexOf("permission denied") >= 0) {
+        if (err === "capture: permission denied in the portal dialog") {
             return i18n("Allow input capture in the portal dialog, or turn the option off");
         }
-        if (err.indexOf("set control_edge") >= 0 || err.indexOf("edge is shared") >= 0) {
+        if (err.startsWith("capture: cannot tell which edge leads to ")
+                || err.startsWith("capture: place the barrier: edge is shared with another output")) {
             return i18n("Set control_edge in config.toml");
         }
-        if (err.indexOf("portal unavailable") >= 0) {
+        if (err === "capture: input capture portal not available (Plasma 6.1+ on Wayland)") {
             return i18n("Requires Plasma 6.1 or newer on Wayland");
         }
         return "";

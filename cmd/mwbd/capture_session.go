@@ -59,17 +59,36 @@ func (r *captureRunner) runSession(ctx context.Context, cs *captureSession, p ca
 	}
 
 	retries := 0
+	// rebuilding is set once a session that worked has died. The first open
+	// and arm give up on failure, which is reported: the cause (no portal, a
+	// rejected barrier) needs the user, and a reconnect or the toggle tries
+	// again. A rebuild instead keeps trying with a growing back-off, because
+	// what killed the session (the portal backend or the compositor
+	// restarting) is usually still coming back up, and LastError keeps
+	// saying the session is down meanwhile. A refusal in the consent dialog
+	// is the user's answer and is never retried.
+	rebuilding := false
 	for {
-		a, err := r.open(ctx)
-		if err != nil {
-			return // reported by open
-		}
-		if err := r.arm(ctx, a, p, edge); err != nil {
-			r.end(ctx, cs, a)
-			if ctx.Err() == nil {
-				r.report(err.Error())
+		a, err := r.open(ctx, rebuilding)
+		if err == nil {
+			if err = r.arm(ctx, a, p, edge); err != nil {
+				r.end(ctx, cs, a)
+				if ctx.Err() == nil && !rebuilding {
+					r.report(err.Error())
+				}
 			}
-			return
+		}
+		if err != nil {
+			if ctx.Err() != nil || !rebuilding || errors.Is(err, capture.ErrConsentDenied) {
+				return // reported by open or above
+			}
+			d := retryDelay(retries)
+			retries++
+			slog.Warn("capture: building a new session failed; trying again", "err", err, "in", d)
+			if !r.sleep(ctx, d) {
+				return
+			}
+			continue
 		}
 		r.clearReport()
 		retries = 0 // a working arm starts the rebuild back-off over
@@ -83,14 +102,24 @@ func (r *captureRunner) runSession(ctx context.Context, cs *captureSession, p ca
 		}
 		// pump returns with ctx alive only when the session died: the ei
 		// connection or the portal session is gone. The peer still is.
+		rebuilding = true
+		r.report(captureLostMsg)
 		d := retryDelay(retries)
 		retries++
 		slog.Info("capture session ended; building a new one", "in", d)
-		select {
-		case <-ctx.Done():
+		if !r.sleep(ctx, d) {
 			return
-		case <-r.deps.after(d):
 		}
+	}
+}
+
+// sleep waits d on the runner's clock; false means ctx ended first.
+func (r *captureRunner) sleep(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-r.deps.after(d):
+		return true
 	}
 }
 
@@ -148,14 +177,16 @@ func (r *captureRunner) waitForEdge(ctx context.Context, p capturePeer, override
 		case <-r.matrix:
 		case <-timeout:
 			timeout, reported = nil, true
-			r.report(fmt.Sprintf("capture: cannot tell which edge leads to %s; set control_edge", p.remote))
+			r.report(captureNoEdgePrefix + p.remote + "; set control_edge")
 		}
 	}
 }
 
 // open creates the portal session (the consent dialog, unless the stored
-// token is still good) and persists the token it returns.
-func (r *captureRunner) open(ctx context.Context) (*armedSession, error) {
+// token is still good) and persists the token it returns. A failure is
+// reported, except while rebuilding, when only a refusal is: the caller
+// retries anything else, and LastError already says the session is down.
+func (r *captureRunner) open(ctx context.Context, rebuilding bool) (*armedSession, error) {
 	old := r.settings().token
 	sess, err := r.deps.open(ctx, old)
 	if err != nil {
@@ -166,6 +197,10 @@ func (r *captureRunner) open(ctx context.Context) (*armedSession, error) {
 			r.denied = true
 			r.mu.Unlock()
 			r.report(captureDeniedMsg)
+		case rebuilding:
+		case errors.Is(err, capture.ErrPortalUnavailable):
+			slog.Info("capture: no input capture portal", "err", err)
+			r.report(capturePortalMissingMsg)
 		default:
 			r.report(captureFailure("open the input capture session", err))
 		}

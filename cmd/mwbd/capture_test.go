@@ -41,22 +41,35 @@ type fakePeer struct {
 	sent   []protocol.Packet
 	trace  []string // packet types and "close", in order
 	closed bool
+	fail   bool // every send fails, as on a link that is already dead
 	poke   func()
+	// mirror, when set, also gets each packet type, so a test can see sends
+	// in one log with the capture session's calls.
+	mirror func(string)
 }
 
 func (p *fakePeer) SendPacket(pkt *protocol.Packet) error {
 	p.mu.Lock()
 	p.sent = append(p.sent, *pkt)
 	p.trace = append(p.trace, typeName(pkt.Type))
-	closed := p.closed
+	closed, fail, mirror := p.closed, p.fail, p.mirror
 	p.mu.Unlock()
+	if mirror != nil {
+		mirror(typeName(pkt.Type))
+	}
 	if p.poke != nil {
 		p.poke()
 	}
-	if closed {
+	if closed || fail {
 		return errors.New("use of closed network connection")
 	}
 	return nil
+}
+
+func (p *fakePeer) setFail(on bool) {
+	p.mu.Lock()
+	p.fail = on
+	p.mu.Unlock()
 }
 func (p *fakePeer) LocalMachineID() uint32 { return testLocalID }
 func (p *fakePeer) Close() error {
@@ -1094,5 +1107,395 @@ func TestSetControlWindowsPublishesToTheSnapshot(t *testing.T) {
 	}
 	if !x.store.Get().ControlWindows {
 		t.Error("ControlWindows not published after turning it on")
+	}
+}
+
+// ---- Failure handling (task 9): the pointer is never lost. ----
+
+func (x *harness) openTokens() []string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return append([]string(nil), x.tokens...)
+}
+
+func (x *harness) setOpenErr(err error) {
+	x.mu.Lock()
+	x.openErr = err
+	x.mu.Unlock()
+}
+
+func (x *harness) timerDurs() []time.Duration {
+	x.timers.mu.Lock()
+	defer x.timers.mu.Unlock()
+	return append([]time.Duration(nil), x.timers.durs...)
+}
+
+// holdKey presses KEY_LEFTSHIFT on the peer and waits for it to arrive.
+func (x *harness) holdKey() {
+	x.t.Helper()
+	n := count(x.peer.order(), "Keyboard")
+	x.ei.events <- ei.Event{Kind: ei.Key, Key: 42, Pressed: true}
+	x.waitUntil("the key to reach the peer", func() bool { return count(x.peer.order(), "Keyboard") == n+1 })
+}
+
+func (x *harness) wantLocalAndDetached() {
+	x.t.Helper()
+	x.h.Do(func() {
+		if d := x.m.Dir(); d != network.DirLocal {
+			x.t.Errorf("Dir() = %v, want local", d)
+		}
+	})
+}
+
+// Scenario 1: the ei connection drops while we drive the peer (the portal
+// backend crashed, the compositor restarted). Held keys come up, the peer's
+// cursor is hidden, the capture is released and the session closed; then a
+// new session is opened with the stored token and armed. LastError says
+// reverse control is down in between, and clears once it is back.
+func TestEIDisconnectReleasesAndReopens(t *testing.T) {
+	first, second := newFakeSession(hdLeft), newFakeSession(hdLeft)
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right", CaptureRestoreToken: "tok-123"}, first, second)
+	x.connect()
+	x.waitCalls(first, "Enable", 1)
+	x.activate(first, 5, 540)
+	x.holdKey()
+
+	x.ei.events <- ei.Event{Kind: ei.Disconnected, Explanation: "portal backend gone"}
+	x.waitCalls(first, "Close", 1)
+	x.waitUntil("a rebuild timer", func() bool { return x.timers.count() == 1 })
+
+	inOrder(t, x.peer.order(), "Keyboard", "Keyboard", "HideMouse")
+	if last := x.peer.packets()[len(x.peer.packets())-1]; last.Type != protocol.HideMouse {
+		t.Errorf("last packet %v, want HideMouse", typeName(last.Type))
+	}
+	inOrder(t, first.log(), "Release(5, 1918, ", "Close", "closeEI")
+	x.wantLocalAndDetached()
+	down := x.lastError()
+	if !strings.HasPrefix(down, "capture: ") {
+		t.Errorf("LastError = %q while reverse control is down, want a capture: message", down)
+	}
+	if n := x.opens.Load(); n != 1 {
+		t.Fatalf("reopened before the back-off (%d opens)", n)
+	}
+
+	x.timers.fire(0)
+	x.waitCalls(second, "Enable", 1)
+	inOrder(t, second.log(), "Zones", "SetBarriers", "EISFD", "dialEI", "Enable")
+	if got := x.openTokens(); len(got) != 2 || got[1] != "tok-123" {
+		t.Errorf("open tokens = %q, want the stored token again", got)
+	}
+	x.waitUntil("LastError to clear", func() bool { return x.lastError() == "" })
+
+	// And the new session drives the peer.
+	x.activate(second, 6, 300)
+}
+
+// Scenario 1, continued: the portal may still be restarting when the rebuild
+// runs. A failed open or arm is retried with a growing back-off instead of
+// leaving reverse control dead until a reconnect, and LastError is set once
+// for the outage, not rewritten by every failed attempt.
+func TestRebuildRetriesTransientFailures(t *testing.T) {
+	first, rejected, good := newFakeSession(hdLeft), newFakeSession(hdLeft), newFakeSession(hdLeft)
+	rejected.failed = []uint32{captureBarrierID}
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"}, first, rejected, good)
+	x.connect()
+	x.waitCalls(first, "Enable", 1)
+
+	x.ei.events <- ei.Event{Kind: ei.Disconnected}
+	x.waitUntil("rebuild timer 1", func() bool { return x.timers.count() == 1 })
+	down := x.lastError()
+	if down == "" {
+		t.Fatal("no LastError after the session died")
+	}
+
+	// The portal is still coming back up.
+	x.setOpenErr(fmt.Errorf("%w: org.freedesktop.DBus.Error.ServiceUnknown", capture.ErrPortalUnavailable))
+	x.timers.fire(0)
+	x.waitUntil("rebuild timer 2", func() bool { return x.timers.count() == 2 })
+	x.setOpenErr(nil)
+
+	// It is up, but the first arm fails.
+	x.timers.fire(1)
+	x.waitCalls(rejected, "Close", 1)
+	x.waitUntil("rebuild timer 3", func() bool { return x.timers.count() == 3 })
+	if got := x.lastError(); got != down {
+		t.Errorf("LastError = %q after failed retries, want it left at %q", got, down)
+	}
+
+	x.timers.fire(2)
+	x.waitCalls(good, "Enable", 1)
+	x.waitUntil("LastError to clear", func() bool { return x.lastError() == "" })
+	want := []time.Duration{captureRetryBase, 2 * captureRetryBase, 4 * captureRetryBase}
+	if got := x.timerDurs(); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("rebuild delays = %v, want %v", got, want)
+	}
+	if n := x.opens.Load(); n != 4 {
+		t.Errorf("opens = %d, want 4 (first, failed, rejected, good)", n)
+	}
+}
+
+// A refusal in the consent dialog during a rebuild is the user's answer, not
+// a transient failure: it latches like a first refusal, and nothing retries.
+func TestRebuildStopsOnConsentDenied(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	s := x.current()
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+
+	x.ei.events <- ei.Event{Kind: ei.Disconnected}
+	x.waitUntil("a rebuild timer", func() bool { return x.timers.count() == 1 })
+	x.setOpenErr(fmt.Errorf("capture: Start: %w", capture.ErrConsentDenied))
+	x.timers.fire(0)
+	done := make(chan struct{})
+	go func() { x.r.wait(); close(done) }()
+	select {
+	case <-done: // the session goroutine gave up
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the session kept retrying after a refusal: %d timers", x.timers.count())
+	}
+
+	if got := x.lastError(); got != captureDeniedMsg {
+		t.Errorf("LastError = %q, want %q", got, captureDeniedMsg)
+	}
+	if n := x.timers.count(); n != 1 {
+		t.Errorf("%d timers after a refusal, want no retry", n)
+	}
+	if n := x.opens.Load(); n != 2 {
+		t.Errorf("opens = %d, want 2", n)
+	}
+}
+
+// Scenario 2 through the runner: Disabled while we drive the peer is handled
+// by the Machine, which re-enables at once. The runner must not add its own
+// back-off re-enable on top, and the next crossing captures again.
+func TestRunnerDisabledWhileControllingEnablesOnce(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	s := x.current()
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+	x.activate(s, 5, 540)
+
+	s.signals <- capture.Signal{Kind: capture.Disabled}
+	x.waitDir(network.DirLocal)
+	// Crossing again goes through the same pump, after the Disabled.
+	x.activate(s, 6, 540)
+
+	if n := count(s.log(), "Enable"); n != 2 {
+		t.Errorf("Enable called %d times, want 2 (the arm, then one after Disabled): %v", n, s.log())
+	}
+	if n := x.timers.count(); n != 0 {
+		t.Errorf("started %d re-enable timers for a Disabled the Machine handled", n)
+	}
+	if has(s.log(), "Release(5") {
+		t.Errorf("released a capture the portal had already ended: %v", s.log())
+	}
+	if count(x.peer.order(), "HideMouse") != 1 {
+		t.Errorf("packets %v, want one HideMouse for the ended capture", x.peer.order())
+	}
+}
+
+// Scenario 2 as KWin 6.8 delivers Meta+Shift+Escape: StopEmulating, then
+// Deactivated. The pointer comes back, nothing is released or re-enabled,
+// and crossing the edge again captures again.
+func TestRunnerEscapeHatchReturnsAndCapturesAgain(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	s := x.current()
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+	x.activate(s, 5, 540)
+
+	x.ei.events <- ei.Event{Kind: ei.StopEmulating}
+	s.signals <- capture.Signal{Kind: capture.Deactivated, ActivationID: 5}
+	x.waitDir(network.DirLocal)
+	if o := x.peer.order(); o[len(o)-1] != "HideMouse" {
+		t.Errorf("packets %v, want HideMouse last", o)
+	}
+
+	x.activate(s, 6, 540)
+	if n := count(s.log(), "Enable"); n != 1 {
+		t.Errorf("Enable called %d times, want only the arm: %v", n, s.log())
+	}
+	if has(s.log(), "Release") || has(s.log(), "Disable") {
+		t.Errorf("escape hatch touched the session: %v", s.log())
+	}
+}
+
+// Scenario 3: the link to the peer drops while we drive it, so every send
+// fails. Leaving the peer is best effort; the capture is still released at
+// the return point, the barrier disarmed and the session closed, and the
+// next handshake opens a fresh one.
+func TestPeerLostDuringControlStillReleases(t *testing.T) {
+	s, next := newFakeSession(hdLeft), newFakeSession(hdLeft)
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"}, s, next)
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+	x.activate(s, 5, 540)
+	x.holdKey()
+	before := len(s.log())
+
+	x.peer.setFail(true)
+	x.ei.events <- ei.Event{Kind: ei.Motion, DX: 3}
+	x.waitUntil("the failed send", func() bool { return count(x.peer.order(), "Mouse") == 2 })
+	// What ReceiveLoop does when the socket dies, then connectLoop.
+	x.h.Do(func() { x.m.OnPeerLost() })
+	x.r.disconnected()
+
+	tail := s.log()[before:]
+	inOrder(t, tail, "Release(5, 1918, ", "Disable", "Close", "closeEI")
+	if n := count(tail, "Release("); n != 1 {
+		t.Errorf("released %d times, want 1: %v", n, tail)
+	}
+	inOrder(t, x.peer.order(), "Keyboard", "Keyboard", "HideMouse") // attempted, though failing
+	x.wantLocalAndDetached()
+	x.h.Do(func() {
+		if x.m.Capture != nil || x.m.Ctrl != nil {
+			t.Error("machine still attached to the closed session")
+		}
+	})
+
+	x.peer.setFail(false)
+	x.connect()
+	x.waitCalls(next, "Enable", 1)
+}
+
+// Scenario 7: the outputs change while we drive the peer (a monitor is
+// unplugged). The runner comes home first, exactly as if the peer had been
+// lost, then places the barrier again and re-arms.
+func TestZonesChangedWhileControlling(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	s := x.current()
+	x.peer.mirror = func(typ string) { s.record("peer %s", typ) }
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+	x.activate(s, 5, 540)
+	before := len(s.log())
+
+	s.signals <- capture.Signal{Kind: capture.ZonesChanged, ZoneSet: 10}
+	x.waitCalls(s, "Enable", 2)
+
+	tail := s.log()[before:]
+	inOrder(t, tail, "peer HideMouse", "Release(5, 1918, ", "Disable", "Zones", "SetBarriers", "Enable")
+	x.wantLocalAndDetached()
+	if strings.HasPrefix(x.lastError(), "capture:") {
+		t.Errorf("LastError = %q after a good re-arm", x.lastError())
+	}
+}
+
+// recordingMouse is the injection side, to show the receive direction still
+// works.
+type recordingMouse struct {
+	mu    sync.Mutex
+	moves int
+}
+
+func (m *recordingMouse) MoveTo(int32, int32) error {
+	m.mu.Lock()
+	m.moves++
+	m.mu.Unlock()
+	return nil
+}
+func (m *recordingMouse) ButtonDown(uint16) error { return nil }
+func (m *recordingMouse) ButtonUp(uint16) error   { return nil }
+func (m *recordingMouse) Wheel(int32) error       { return nil }
+
+// Scenario 8: no InputCapture portal (X11, Plasma before 6.1, another
+// desktop). control_windows stays accepted, LastError says why it cannot
+// work, nothing retries, and Windows can still drive this machine.
+func TestPortalUnavailableIsReportedNotFatal(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	mouse := &recordingMouse{}
+	x.h.Mouse = mouse
+	x.setOpenErr(fmt.Errorf("%w: org.freedesktop.DBus.Error.InvalidArgs: No such interface “org.freedesktop.portal.InputCapture”",
+		capture.ErrPortalUnavailable))
+	x.connect()
+	x.waitUntil("LastError", func() bool { return x.lastError() != "" })
+	x.r.wait()
+
+	if got := x.lastError(); got != "capture: input capture portal not available (Plasma 6.1+ on Wayland)" {
+		t.Errorf("LastError = %q", got)
+	}
+	if !x.store.Get().ControlWindows {
+		t.Error("control_windows switched off by a missing portal")
+	}
+	if n := x.timers.count(); n != 0 {
+		t.Errorf("%d retry timers for a missing portal", n)
+	}
+
+	pkt := &protocol.Packet{Type: protocol.Mouse, Src: testRemoteID, Des: testLocalID}
+	pkt.Mouse.X, pkt.Mouse.Y, pkt.Mouse.DwFlags = 30000, 30000, protocol.WM_MOUSEMOVE
+	x.h.HandlePacket(pkt)
+	x.waitDir(network.DirRemoteHere)
+	mouse.mu.Lock()
+	moves := mouse.moves
+	mouse.mu.Unlock()
+	if moves != 1 {
+		t.Errorf("injected %d moves, want 1", moves)
+	}
+	if has(x.peer.order(), "close") {
+		t.Error("the connection was closed over a missing portal")
+	}
+}
+
+// Scenario 9: SIGTERM while we drive the peer. The peer's last packets are
+// the HideMouse that hands it back and then the ByeBye, and the capture is
+// released before the session closes — whether or not the link still
+// carries packets.
+func TestShutdownWhileControlling(t *testing.T) {
+	for _, dead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dead link %v", dead), func(t *testing.T) {
+			x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+			s := x.current()
+			if !x.app.adopt(x.peer, 0) {
+				t.Fatal("adopt refused the connection")
+			}
+			x.connect()
+			x.waitCalls(s, "Enable", 1)
+			x.activate(s, 5, 540)
+			x.peer.setFail(dead)
+
+			// Hold the handler while shutdown starts, so the capture
+			// teardown (which needs it) is slow: shutdown must wait for
+			// it, not say ByeBye and close meanwhile.
+			x.h.Do(func() {
+				go x.app.closeOnCancel(x.ctx)
+				x.cancel()
+				x.waitUntil("shutdown to start a bounded wait", func() bool { return x.timers.count() == 1 })
+				if d := x.timerDurs()[0]; d != captureShutdownWait {
+					t.Errorf("shutdown's first wait is %v, want the capture teardown's %v: it went for the ByeBye first", d, captureShutdownWait)
+				}
+			})
+			x.waitUntil("the connection to close", func() bool { return has(x.peer.order(), "close") })
+
+			var types []string
+			for _, p := range x.peer.packets() {
+				types = append(types, typeName(p.Type))
+			}
+			if n := len(types); n < 2 || types[n-2] != "HideMouse" || types[n-1] != "ByeBye" {
+				t.Errorf("packets %v, want them to end HideMouse, ByeBye", types)
+			}
+			inOrder(t, s.log(), "Release(5, 1918, ", "Disable", "Close")
+			x.wantLocalAndDetached()
+		})
+	}
+}
+
+// The applet's hints match the daemon's messages exactly or by a prefix
+// only the daemon uses; this keeps the two from drifting apart.
+func TestAppletHintsMatchDaemonMessages(t *testing.T) {
+	qml, err := os.ReadFile(filepath.Join("..", "..", "plasmoid", "contents", "ui", "FullRepresentation.qml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range []string{captureDeniedMsg, capturePortalMissingMsg, captureNoEdgePrefix, captureSharedEdgePrefix} {
+		if !strings.Contains(string(qml), `"`+msg+`"`) {
+			t.Errorf("the applet does not match %q", msg)
+		}
+	}
+	if strings.Contains(string(qml), `indexOf("permission denied")`) {
+		t.Error("the consent hint still matches any error containing \"permission denied\"")
+	}
+	shared := captureFailure("place the barrier", fmt.Errorf("%w: 2 outputs reach the right edge", capture.ErrNoOuterEdge))
+	if !strings.HasPrefix(shared, captureSharedEdgePrefix) {
+		t.Errorf("shared-edge failure %q lacks the prefix the applet matches", shared)
 	}
 }
