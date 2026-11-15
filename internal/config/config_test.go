@@ -185,3 +185,64 @@ func TestSavePreservesAutoConnectFalse(t *testing.T) {
 		t.Error("autoconnect = false was lost across Save and Load")
 	}
 }
+
+func TestLoadDefaultsControlWindowsFalse(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "host = \"10.0.0.5\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ControlWindows {
+		t.Error("ControlWindows = true for a config with no control_windows key, want false")
+	}
+	if cfg.CaptureRestoreToken != "" || cfg.ControlEdge != "" {
+		t.Errorf("token %q, edge %q; want both empty", cfg.CaptureRestoreToken, cfg.ControlEdge)
+	}
+}
+
+func TestLoadReadsControlWindows(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "host = \"10.0.0.5\"\ncontrol_windows = true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.ControlWindows {
+		t.Error("ControlWindows = false with control_windows = true")
+	}
+}
+
+func TestSaveRoundTripsCaptureToken(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	in := &Config{Host: "10.0.0.5", Port: 15100, ControlWindows: true, CaptureRestoreToken: "tok-1", ControlEdge: "left"}
+	if err := Save(path, in); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`control_windows = true`, `capture_restore_token = "tok-1"`, `control_edge = "left"`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("saved file lacks %s:\n%s", want, b)
+		}
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.ControlWindows || cfg.CaptureRestoreToken != "tok-1" || cfg.ControlEdge != "left" {
+		t.Errorf("round trip = %v, %q, %q; want true, tok-1, left", cfg.ControlWindows, cfg.CaptureRestoreToken, cfg.ControlEdge)
+	}
+}
+
+func TestLoadRejectsUnknownControlEdge(t *testing.T) {
+	_, err := Load(writeConfig(t, "host = \"10.0.0.5\"\ncontrol_edge = \"sideways\"\n"))
+	if err == nil || !strings.Contains(err.Error(), "control_edge") {
+		t.Fatalf("Load() error = %v, want one naming control_edge", err)
+	}
+}
+
+func TestLoadStillRefusesKeyField(t *testing.T) {
+	path := writeConfig(t, "host = \"10.0.0.5\"\ncontrol_windows = true\ncapture_restore_token = \"t\"\nkey = \"hunter2\"\n")
+	if _, err := Load(path); !errors.Is(err, ErrKeyInFile) {
+		t.Fatalf("Load() error = %v, want ErrKeyInFile", err)
+	}
+}
