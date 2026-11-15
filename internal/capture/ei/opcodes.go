@@ -68,6 +68,12 @@ const (
 	evConnection
 )
 
+// Requests the receiver event loop sends (see TestRequestConstantsMatchTable).
+const (
+	reqSeatBind     uint32 = 1 // ei_seat.bind
+	reqPingpongDone uint32 = 0 // ei_pingpong.done
+)
+
 // contextReceiver is ei_handshake.context_type.receiver.
 const contextReceiver uint32 = 1
 

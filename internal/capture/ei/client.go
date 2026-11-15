@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 )
 
 // object is a live protocol object. An empty iface marks an id the client
@@ -22,12 +23,21 @@ type object struct {
 // those descriptors). Args is nil when the object or opcode is unknown; the
 // undecoded bytes are always available in Raw.
 //
+// Iface and Version describe the receiving object; Iface is empty when the
+// object is unknown. Released is set when the object was once live but has
+// since been released or destroyed: the message is decoded as usual (its
+// descriptors must still be claimed) but is a late arrival the caller may
+// discard.
+//
 // Decoding happens inside recv, in arrival order, because descriptors are
 // matched to fd arguments by order (see transport).
 type message struct {
 	header
-	Raw  []byte
-	Args []any
+	Raw      []byte
+	Args     []any
+	Iface    string
+	Version  uint32
+	Released bool
 }
 
 // Client is a receiver-context ei connection. After Dial returns it is
@@ -40,7 +50,13 @@ type Client struct {
 
 	mu      sync.Mutex
 	objects map[uint64]object
-	nextID  uint64
+	// released remembers objects that were live until release. Servers may
+	// have events in flight for an object when it is destroyed; remembering
+	// its interface lets recv decode them (and claim their descriptors)
+	// instead of mistaking them for traffic on an unknown object. Server
+	// object ids are never reused, so the entries are never stale.
+	released map[uint64]object
+	nextID   uint64
 
 	// Fixed once Dial returns.
 	versions   map[string]uint32
@@ -48,14 +64,22 @@ type Client struct {
 
 	closeOnce sync.Once
 	closeErr  error
+
+	// Event loop state (see Run). lastSerial is written only by the loop
+	// goroutine and is safe to read once Run's channel is closed.
+	running    atomic.Bool
+	runDone    chan struct{} // closed when the loop goroutine has exited
+	lastSerial uint32
 }
 
 func newClient(conn *net.UnixConn) *Client {
 	return &Client{
 		t:        newTransport(conn),
 		objects:  map[uint64]object{0: {iface: "ei_handshake", version: handshakeVersion}},
+		released: map[uint64]object{},
 		nextID:   1,
 		versions: map[string]uint32{},
+		runDone:  make(chan struct{}),
 	}
 }
 
@@ -157,19 +181,21 @@ func (c *Client) send(object uint64, opcode uint32, args ...any) error {
 	return c.t.writeMessage(marshal(object, opcode, data), fds)
 }
 
-// recv blocks for the next message. A message for an unknown object is
-// returned undecoded rather than failing: after releasing an object the
-// server may still have events in flight for it.
+// recv blocks for the next message. A message for an unknown object, or with
+// an opcode the object's interface does not have, is returned undecoded
+// (Args nil) rather than failing here; it is up to the caller to treat that as
+// a protocol error, because any descriptors it carried were not claimed.
 func (c *Client) recv() (message, error) {
 	h, raw, err := c.t.readMessage()
 	if err != nil {
 		return message{}, err
 	}
 	msg := message{header: h, Raw: raw}
-	obj, ok := c.lookup(h.Object)
+	obj, released, ok := c.resolve(h.Object)
 	if !ok {
 		return msg, nil
 	}
+	msg.Iface, msg.Version, msg.Released = obj.iface, obj.version, released
 	sig, ok := eventSig(obj.iface, h.Opcode)
 	if !ok {
 		return msg, nil
@@ -217,6 +243,7 @@ func (c *Client) register(id uint64, iface string, version uint32) error {
 		return fmt.Errorf("ei: object id %#x lies in the client-allocated range", id)
 	}
 	c.objects[id] = object{iface: iface, version: version}
+	delete(c.released, id)
 	return nil
 }
 
@@ -227,10 +254,26 @@ func (c *Client) lookup(id uint64) (object, bool) {
 	return o, ok && o.iface != ""
 }
 
-// release forgets an object, for example after its destroyed event.
+// resolve finds the interface of an object that is live or was released.
+func (c *Client) resolve(id uint64) (o object, released, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if o, ok := c.objects[id]; ok && o.iface != "" {
+		return o, false, true
+	}
+	o, ok = c.released[id]
+	return o, ok, ok
+}
+
+// release forgets an object, for example after its destroyed event. Late
+// events for it stay decodable (see Client.released). The handshake object is
+// not remembered: nothing may follow its connection event.
 func (c *Client) release(id uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if o, ok := c.objects[id]; ok && o.iface != "" && id != 0 {
+		c.released[id] = o
+	}
 	delete(c.objects, id)
 }
 

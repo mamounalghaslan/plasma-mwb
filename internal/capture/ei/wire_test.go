@@ -413,3 +413,18 @@ func TestHandshakeConstantsMatchTable(t *testing.T) {
 		}
 	}
 }
+
+func TestRequestConstantsMatchTable(t *testing.T) {
+	for _, c := range []struct {
+		iface string
+		code  uint32
+		name  string
+	}{
+		{"ei_seat", reqSeatBind, "bind"},
+		{"ei_pingpong", reqPingpongDone, "done"},
+	} {
+		if got := ifaces[c.iface].requests[c.code].name; got != c.name {
+			t.Errorf("%s request %d is %s, constant says %s", c.iface, c.code, got, c.name)
+		}
+	}
+}
