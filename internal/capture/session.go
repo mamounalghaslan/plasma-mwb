@@ -94,6 +94,10 @@ type Session interface {
 	// RestoreToken is the token returned by Start; persist it. It is empty on
 	// portals older than version 2, which have no tokens.
 	RestoreToken() string
+	// Version is the InputCapture portal version the session was opened on.
+	// Below 2 there are no restore tokens, so the approval cannot be
+	// remembered.
+	Version() uint32
 	// EISFD returns the fd from ConnectToEIS. The portal requires this before
 	// Enable and allows it once per session, so it errors after either. The
 	// caller owns the returned fd.

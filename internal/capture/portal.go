@@ -63,6 +63,7 @@ type session struct {
 	sender string // our unique bus name as it appears in request paths
 
 	restoreToken string
+	version      uint32 // the portal's InputCapture version
 	tokens       atomic.Uint64
 
 	sigIn chan *dbus.Signal
@@ -158,6 +159,7 @@ func (s *session) create(ctx context.Context, restoreToken string) error {
 	if version == 0 {
 		return fmt.Errorf("%w: it reports version %v", ErrPortalUnavailable, v.Value())
 	}
+	s.version = version
 
 	if version < 2 {
 		return s.createV1(ctx)
@@ -306,6 +308,9 @@ func (s *session) token() string {
 }
 
 func (s *session) RestoreToken() string { return s.restoreToken }
+
+// Version implements Session.
+func (s *session) Version() uint32 { return s.version }
 
 func (s *session) Signals() <-chan Signal { return s.out }
 

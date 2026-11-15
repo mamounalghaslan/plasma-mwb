@@ -218,14 +218,21 @@ func (r *captureRunner) open(ctx context.Context, rebuilding bool) (*armedSessio
 		_ = sess.Close()
 		return nil, ctx.Err()
 	}
-	r.persistToken(old, sess.RestoreToken())
+	r.persistToken(old, sess)
 	return &armedSession{sess: sess, ctl: &sessionControl{s: sess}}, nil
 }
 
 // persistToken saves a new token, and clears a stored one the portal did not
 // hand back: KWin issues one only when the dialog's remember option is ticked.
-func (r *captureRunner) persistToken(old, got string) {
-	if got == "" {
+// A version 1 portal (Plasma 6.1 to 6.6) has no tokens and no such option.
+func (r *captureRunner) persistToken(old string, sess capture.Session) {
+	got := sess.RestoreToken()
+	switch {
+	case got != "":
+	case sess.Version() < 2:
+		slog.Info("capture: this Plasma version cannot remember the approval; the permission dialog appears on each connection",
+			"portal_version", sess.Version())
+	default:
 		slog.Info("capture: approval not remembered; tick the remember option in the permission dialog to skip it next time")
 	}
 	if got == old {

@@ -47,6 +47,9 @@ func TestOpenV2SendsRestoreToken(t *testing.T) {
 	if got := s.RestoreToken(); got != "fresh-token" {
 		t.Errorf("RestoreToken() = %q, want the token the portal replied with", got)
 	}
+	if got := s.Version(); got != 2 {
+		t.Errorf("Version() = %d, want 2", got)
+	}
 	if got := r.f.callOrder(); !reflect.DeepEqual(got, []string{"CreateSession2", "Start"}) {
 		t.Fatalf("calls = %v, want CreateSession2 then Start", got)
 	}
@@ -80,6 +83,9 @@ func TestOpenV1FallsBackToCreateSession(t *testing.T) {
 	}
 	if s.RestoreToken() != "" {
 		t.Errorf("RestoreToken() = %q, want empty on a version 1 portal", s.RestoreToken())
+	}
+	if got := s.Version(); got != 1 {
+		t.Errorf("Version() = %d, want 1", got)
 	}
 	create := get(r.f, func(f *fakePortal) map[string]dbus.Variant { return f.createOpts })
 	if v, _ := create["capabilities"].Value().(uint32); v != 3 {

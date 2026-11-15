@@ -8,9 +8,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1634,5 +1636,55 @@ func TestRunnerReportsInvalidControlEdge(t *testing.T) {
 	}
 	if n := len(x.openTokens()); n != 0 {
 		t.Errorf("opened %d portal sessions with an invalid edge", n)
+	}
+}
+
+// lockedBuffer is a bytes.Buffer safe for slog writes from several goroutines.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// captureSlog routes slog to a buffer for one test.
+func captureSlog(t *testing.T) *lockedBuffer {
+	t.Helper()
+	b := &lockedBuffer{}
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(b, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return b
+}
+
+// A version 1 portal (Plasma 6.1 to 6.6) has no restore tokens at all, so
+// telling the user to tick a remember option that does not exist is wrong.
+func TestNoTokenNoteMatchesThePortalVersion(t *testing.T) {
+	for _, tc := range []struct {
+		version   uint32
+		want, not string
+	}{
+		{1, "this Plasma version cannot remember the approval; the permission dialog appears on each connection", "tick the remember option"},
+		{2, "tick the remember option", "cannot remember"},
+	} {
+		logs := captureSlog(t)
+		r := &captureRunner{saveToken: func(string) error { return nil }}
+		s := newFakeSession(hdLeft)
+		s.token, s.version = "", tc.version
+		r.persistToken("", s)
+		out := logs.String()
+		if !strings.Contains(out, "level=INFO") || !strings.Contains(out, tc.want) || strings.Contains(out, tc.not) {
+			t.Errorf("version %d: log = %q, want an info line saying %q", tc.version, out, tc.want)
+		}
 	}
 }

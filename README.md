@@ -98,7 +98,9 @@ or newer on Wayland.
 
 - **Permission.** Plasma asks for permission the first time. Tick the remember
   option in that dialog so it is not asked again; without it the dialog comes
-  back every time the daemon starts.
+  back every time the daemon starts. Plasma 6.1 to 6.6 cannot remember the
+  approval at all (the dialog has no such option there), so it appears on each
+  connection; Plasma 6.7 and later can.
 - **Escape hatch.** Press Meta+Shift+Escape to take the pointer back at any
   time.
 - **Key repeat.** A key held down repeats on Windows after 600 ms, 25 times a
@@ -250,7 +252,9 @@ restarts, the monitor with the barrier goes away, or the daemon is stopped.
 
 **The permission dialog keeps coming back.** Tick the remember option in the
 dialog. Without it the desktop issues no restore token, so the dialog is shown
-again every time the daemon starts or rebuilds its session.
+again every time the daemon starts or rebuilds its session. Plasma 6.1 to 6.6
+has no remember option: its portal cannot issue a token, so the dialog appears
+on each connection, and the log says so.
 
 **"permission denied in the portal dialog".** The dialog was refused. The
 daemon will not ask again until you untick and tick **Let this machine control

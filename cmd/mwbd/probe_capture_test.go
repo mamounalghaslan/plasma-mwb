@@ -28,6 +28,7 @@ type fakeSession struct {
 	zones       []capture.Zone
 	failed      []uint32
 	token       string
+	version     uint32
 	releaseErr  error
 	disableErr  error
 	signals     chan capture.Signal
@@ -42,6 +43,7 @@ func newFakeSession(zones ...capture.Zone) *fakeSession {
 	return &fakeSession{
 		zones:   zones,
 		token:   "tok-123",
+		version: 2,
 		signals: make(chan capture.Signal, 16),
 	}
 }
@@ -65,6 +67,7 @@ func (f *fakeSession) log() []string {
 }
 
 func (f *fakeSession) RestoreToken() string { return f.token }
+func (f *fakeSession) Version() uint32      { return f.version }
 func (f *fakeSession) EISFD(context.Context) (int, error) {
 	f.record("EISFD")
 	return 7, nil
