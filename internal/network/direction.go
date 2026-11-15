@@ -332,6 +332,20 @@ func (m *Machine) OnCaptureEvent(ev ei.Event) error {
 		m.halted = true
 		return ErrCaptureDisconnected
 	case ei.StartEmulating:
+		if m.dir == DirRemoteHere {
+			// The barrier is disarmed while the peer drives us, yet KWin was
+			// seen capturing anyway (after our own Disable, with no
+			// Activated). Nothing here will drive the peer from this
+			// capture, so hand the pointer straight back rather than hold
+			// it while its input is dropped.
+			slog.Debug("capture started while the peer drives us; releasing", "id", ev.Sequence)
+			x, y := m.edgeMidpoint()
+			m.release(ev.Sequence, x, y)
+			m.markReleased(ev.Sequence)
+			m.emulating = false
+			m.dropPending()
+			return nil
+		}
 		m.halted = false
 		m.forgetReleased(ev.Sequence)
 		m.emulating = true

@@ -1408,3 +1408,49 @@ func TestLeavingHereRemoteCancelsKeyRepeat(t *testing.T) {
 		}
 	}
 }
+
+// Live (KWin 6.8.2 + PowerToys): right after this machine hands control back
+// from Windows, Windows broadcasts MachineSwitched announcing that this
+// machine is active again. It is not Windows taking over: with reverse
+// control on, only input addressed to us proves the peer drives us.
+func TestHandlerIgnoresMachineSwitchedAfterHandBack(t *testing.T) {
+	for _, des := range []uint32{4242, protocol.IDAll} {
+		hd, dh, _, _ := handlerWithMachine(t)
+		dh.m.OnActivated(1, 1925, 300)
+		dh.m.OnDeactivated(1) // back home
+		dh.cap.calls = nil
+
+		hd.HandlePacket(machineSwitched(des))
+
+		if got := hd.Machine().Dir(); got != DirLocal {
+			t.Errorf("des %d: Dir() = %v, want local", des, got)
+		}
+		dh.wantOps(t) // the barrier stays armed
+
+		hd.HandlePacket(mouseTo(4242, 2000, 30000))
+		if got := hd.Machine().Dir(); got != DirRemoteHere {
+			t.Errorf("des %d: after a Mouse packet Dir() = %v, want remote-here", des, got)
+		}
+	}
+}
+
+// If KWin captures the pointer while the peer drives us (live: it did so
+// after our own Disable, and sent no Activated), the capture must be handed
+// straight back, not left holding the pointer while its input is dropped.
+func TestStartEmulatingWhilePeerDrivesUsReleases(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnPeerInput()
+	h.cap.calls = nil
+
+	h.feed(t, startEmulating(9), motion(5, 0), motion(5, 0))
+
+	h.wantOps(t, "release")
+	x, y := h.m.edgeMidpoint()
+	wantRelease(t, h.cap.calls[0], 9, x, y)
+	if len(h.peer.sent) != 0 {
+		t.Errorf("sent %d packets to the peer, want none", len(h.peer.sent))
+	}
+	if got := h.m.Dir(); got != DirRemoteHere {
+		t.Errorf("Dir() = %v, want remote-here", got)
+	}
+}

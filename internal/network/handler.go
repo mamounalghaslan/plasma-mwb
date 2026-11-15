@@ -228,9 +228,17 @@ func (h *Handler) handlePacket(pkt *protocol.Packet) {
 		// takeover: Windows may announce our own entry, and treating that as
 		// a takeover would bounce control straight back on every crossing.
 		// Only a Mouse packet addressed to us hands control back then.
+		//
+		// With reverse control on, the announcement is not a takeover in any
+		// direction: right after we hand control back from the peer, Windows
+		// broadcasts that this machine is active again (seen live, ~10 ms
+		// after the hand-back), which is indistinguishable from Windows
+		// switching to us. Its first Mouse packet follows within milliseconds
+		// when Windows really does take over, so wait for that.
 		if pkt.Des == h.localMachineID() || pkt.Des == protocol.IDAll {
-			if h.machine().Dir() == DirHereRemote {
-				slog.Debug("ignoring MachineSwitched while driving the peer", "des", pkt.Des)
+			if h.machine().capturing() {
+				slog.Debug("ignoring MachineSwitched while reverse control is on",
+					"des", pkt.Des, "direction", h.machine().Dir())
 				return
 			}
 			h.machine().OnPeerInput()
