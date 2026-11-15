@@ -163,3 +163,15 @@ func TestWatchDisplaysStopsOnContextCancel(t *testing.T) {
 		t.Fatal("watchDisplays did not return after its context was cancelled")
 	}
 }
+
+// TestMapperSinksReachesEverySink: a layout change must reach both the
+// handler (injected input) and the capture runner (barrier re-arm).
+func TestMapperSinksReachesEverySink(t *testing.T) {
+	a, b := newRecordingSink(), newRecordingSink()
+	d := display.Rect{W: 1920, H: 1080}
+	m := input.NewMapper(d, d)
+	mapperSinks{a, b}.SetMapper(m)
+	if a.count() != 1 || b.count() != 1 || a.last() != m || b.last() != m {
+		t.Fatalf("sinks got %d and %d mappers, want 1 each", a.count(), b.count())
+	}
+}

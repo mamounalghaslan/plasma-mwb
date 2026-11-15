@@ -198,18 +198,31 @@ func run() error {
 	handler.SetMapper(mapper)
 	handler.Cursor.Center()
 
+	// One direction Machine for the daemon's lifetime; the capture runner
+	// attaches and detaches sessions to it.
+	machine := &network.Machine{}
+	handler.SetMachine(machine)
+
 	// Publish input focus. The handler reports direction transitions only, so
 	// this is a property change per crossing, not per packet. HasFocus keeps
-	// its old meaning: the peer is driving this machine.
+	// its old meaning: the peer is driving this machine. This is the only
+	// direction sink: Machine.OnChange stays nil so nothing is published twice.
 	handler.OnDirection = func(d network.Direction) {
 		a.store.Update(func(s *state.Snapshot) { s.HasFocus = d == network.DirRemoteHere })
 	}
+
+	// Reverse control (control_windows): the runner opens a capture session
+	// once a peer is connected and feeds it to the Machine.
+	runner := newCaptureRunner(ctx, handler, machine, store, realCaptureDeps(),
+		a.captureSettings, a.saveCaptureToken, cfg != nil && cfg.ControlWindows)
+	handler.OnMatrix = runner.matrixChanged
+	a.setCapture(runner)
 
 	// Watch for monitors appearing or disappearing while a connection is up.
 	// connectLoop re-detects before every dial, but heartbeats now keep links
 	// alive indefinitely, so a dial may not happen for hours — long enough for
 	// the cursor to stay mapped against a layout that no longer exists.
-	go watchDisplays(ctx, handler, func(c context.Context) (input.Mapper, error) {
+	go watchDisplays(ctx, mapperSinks{handler, runner}, func(c context.Context) (input.Mapper, error) {
 		cfg, _, _ := a.snapshot()
 		target := ""
 		if cfg != nil {
@@ -290,14 +303,9 @@ func closeMessage(err error) string {
 func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 	backoff := supervisor.NewBackoff()
 
-	// Without this, a ReceiveLoop blocked on a read never notices ctx
-	// cancellation, and systemctl --user stop hangs until systemd SIGKILLs
-	// the process. shutdown() also latches "closed", so a dial that completes
-	// after cancellation is closed on arrival rather than adopted.
-	go func() {
-		<-ctx.Done()
-		a.shutdown()
-	}()
+	// shutdown() also latches "closed", so a dial that completes after
+	// cancellation is closed on arrival rather than adopted.
+	go a.closeOnCancel(ctx)
 
 	for ctx.Err() == nil {
 		// Connect() is specified to reset the backoff. It runs on the D-Bus
@@ -401,7 +409,18 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 		})
 		slog.Info("connected", "remote", conn.RemoteName)
 
+		// Not before the handshake: without a peer there is nowhere to send
+		// captured input, and a consent dialog would be confusing.
+		capRunner := a.captureRunner()
+		capRunner.connected(capturePeer{
+			conn: conn, local: conn.LocalName, remote: conn.RemoteName, remoteID: conn.RemoteMachineID(),
+		})
+
 		loopErr := network.ReceiveLoop(conn, handler)
+		// ReceiveLoop has already reset the Machine (OnPeerLost); this
+		// drains what the session still had queued and closes it, and
+		// returns only once it is gone, so the next connection starts clean.
+		capRunner.disconnected()
 		_ = conn.Close()
 		a.setConn(nil) // the daemon may be shutting down; the bool is moot here
 

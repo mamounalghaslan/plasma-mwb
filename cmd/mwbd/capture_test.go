@@ -1,0 +1,787 @@
+// cmd/mwbd/capture_test.go
+//
+// Everything here runs against fakes: the capture session, the ei event
+// stream, the session opener, the peer connection and the clock. Nothing in
+// this file may open the real InputCapture portal or connect to a bus: doing
+// so pops a consent dialog on the developer's desktop. Config files live in
+// t.TempDir().
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mamounalghaslan/plasma-mwb/internal/capture"
+	"github.com/mamounalghaslan/plasma-mwb/internal/capture/ei"
+	"github.com/mamounalghaslan/plasma-mwb/internal/config"
+	"github.com/mamounalghaslan/plasma-mwb/internal/display"
+	"github.com/mamounalghaslan/plasma-mwb/internal/input"
+	"github.com/mamounalghaslan/plasma-mwb/internal/network"
+	"github.com/mamounalghaslan/plasma-mwb/internal/protocol"
+	"github.com/mamounalghaslan/plasma-mwb/internal/state"
+)
+
+const (
+	testLocalID  uint32 = 4242
+	testRemoteID uint32 = 0x55
+)
+
+// fakePeer records the packets sent to the peer.
+type fakePeer struct {
+	mu   sync.Mutex
+	sent []protocol.Packet
+	poke func()
+}
+
+func (p *fakePeer) SendPacket(pkt *protocol.Packet) error {
+	p.mu.Lock()
+	p.sent = append(p.sent, *pkt)
+	p.mu.Unlock()
+	if p.poke != nil {
+		p.poke()
+	}
+	return nil
+}
+func (p *fakePeer) LocalMachineID() uint32 { return testLocalID }
+
+func (p *fakePeer) packets() []protocol.Packet {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]protocol.Packet(nil), p.sent...)
+}
+
+// fakeTimers stands in for time.After. Each request gets its own unbuffered
+// channel, which the test fires by hand: fire returns once the runner has
+// taken the tick, so a timer the runner abandoned is visible as a fire that
+// never completes (fireAsync).
+type fakeTimers struct {
+	mu   sync.Mutex
+	reqs []chan time.Time
+	durs []time.Duration
+	poke func()
+}
+
+func (f *fakeTimers) after(d time.Duration) <-chan time.Time {
+	ch := make(chan time.Time)
+	f.mu.Lock()
+	f.reqs = append(f.reqs, ch)
+	f.durs = append(f.durs, d)
+	f.mu.Unlock()
+	if f.poke != nil {
+		f.poke()
+	}
+	return ch
+}
+
+func (f *fakeTimers) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.reqs)
+}
+
+func (f *fakeTimers) fire(i int) { <-f.fireAsync(i) }
+
+// fireAsync offers the tick from a goroutine; the returned channel closes
+// once the runner has taken it.
+func (f *fakeTimers) fireAsync(i int) <-chan struct{} {
+	f.mu.Lock()
+	ch := f.reqs[i]
+	f.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		select {
+		case ch <- time.Time{}:
+			close(done)
+		case <-time.After(10 * time.Second): // never taken: let the goroutine go
+		}
+	}()
+	return done
+}
+
+// harness wires a real Handler, Machine, app and captureRunner to fakes.
+type harness struct {
+	t      *testing.T
+	h      *network.Handler
+	m      *network.Machine
+	store  *state.Store
+	app    *app
+	r      *captureRunner
+	peer   *fakePeer
+	ei     *fakeEI
+	timers *fakeTimers
+	path   string
+
+	poke chan struct{}
+
+	mu       sync.Mutex
+	sessions []*fakeSession // handed out by open, in order; the last repeats
+	last     *fakeSession   // the session open handed out most recently
+	tokens   []string       // the token each open was given
+	openErr  error
+	opens    atomic.Int32
+	dirs     []network.Direction
+}
+
+var hdLeft = capture.Zone{W: 1920, H: 1080}
+
+func newHarness(t *testing.T, cfg *config.Config, sessions ...*fakeSession) *harness {
+	t.Helper()
+	if cfg.Host == "" {
+		cfg.Host = "10.0.0.5"
+	}
+	if cfg.Name == "" {
+		cfg.Name = "linux"
+	}
+	if cfg.Port == 0 {
+		cfg.Port = 15100
+	}
+	if len(sessions) == 0 {
+		sessions = []*fakeSession{newFakeSession(hdLeft)}
+	}
+	x := &harness{
+		t:        t,
+		h:        &network.Handler{LocalName: cfg.Name},
+		m:        &network.Machine{},
+		store:    state.NewStore(),
+		ei:       newFakeEI(),
+		timers:   &fakeTimers{},
+		path:     filepath.Join(t.TempDir(), "config.toml"),
+		poke:     make(chan struct{}, 1),
+		sessions: sessions,
+	}
+	for _, s := range sessions {
+		s.poke = x.poke
+	}
+	x.peer = &fakePeer{poke: x.nudge}
+	x.timers.poke = x.nudge
+	x.h.SetMachine(x.m)
+	x.h.OnDirection = func(d network.Direction) {
+		x.mu.Lock()
+		x.dirs = append(x.dirs, d)
+		x.mu.Unlock()
+		x.nudge()
+		x.store.Update(func(s *state.Snapshot) { s.HasFocus = d == network.DirRemoteHere })
+	}
+	snaps, cancelSub := x.store.Subscribe()
+	go func() {
+		for range snaps {
+			x.nudge()
+		}
+	}()
+
+	x.app = newApp(x.path, cfg, x.store)
+	deps := captureDeps{
+		probeDeps: probeDeps{
+			open: func(_ context.Context, token string) (capture.Session, error) {
+				x.opens.Add(1)
+				x.mu.Lock()
+				defer x.mu.Unlock()
+				x.tokens = append(x.tokens, token)
+				if x.openErr != nil {
+					return nil, x.openErr
+				}
+				s := x.sessions[0]
+				if len(x.sessions) > 1 {
+					x.sessions = x.sessions[1:]
+				}
+				x.last = s
+				return s, nil
+			},
+			dialEI: func(_ context.Context, fd int) (<-chan ei.Event, func() error, error) {
+				s := x.current()
+				s.record("dialEI(%d)", fd)
+				return x.ei.events, func() error {
+					s.record("closeEI")
+					return nil
+				}, nil
+			},
+		},
+		after:    x.timers.after,
+		edgeWait: 5 * time.Second,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	x.r = newCaptureRunner(ctx, x.h, x.m, x.store, deps, x.app.captureSettings, x.app.saveCaptureToken, cfg.ControlWindows)
+	x.h.OnMatrix = x.r.matrixChanged
+	x.app.setCapture(x.r)
+	t.Cleanup(func() {
+		x.r.disconnected()
+		cancel()
+		x.r.wait()
+		cancelSub()
+	})
+	return x
+}
+
+func (x *harness) nudge() {
+	select {
+	case x.poke <- struct{}{}:
+	default:
+	}
+}
+
+// current is the session open handed out most recently, or the one it will
+// hand out first.
+func (x *harness) current() *fakeSession {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.last != nil {
+		return x.last
+	}
+	return x.sessions[0]
+}
+
+func (x *harness) connect() {
+	x.r.connected(capturePeer{conn: x.peer, local: "linux", remote: "WINPC", remoteID: testRemoteID})
+}
+
+// waitUntil blocks until cond holds. Every fake nudges the harness after a
+// change, so this needs no sleeps; the deadline only bounds a broken test.
+func (x *harness) waitUntil(what string, cond func() bool) {
+	x.t.Helper()
+	deadline := time.After(5 * time.Second)
+	for !cond() {
+		select {
+		case <-x.poke:
+		case <-deadline:
+			x.t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+func count(calls []string, prefix string) int {
+	n := 0
+	for _, c := range calls {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func (x *harness) waitCalls(s *fakeSession, prefix string, n int) {
+	x.t.Helper()
+	x.waitUntil(fmt.Sprintf("%d x %s", n, prefix), func() bool { return count(s.log(), prefix) >= n })
+}
+
+func (x *harness) waitDir(d network.Direction) {
+	x.t.Helper()
+	x.waitUntil("direction "+d.String(), func() bool {
+		var got network.Direction
+		x.h.Do(func() { got = x.m.Dir() })
+		return got == d
+	})
+}
+
+func (x *harness) lastError() string { return x.store.Get().LastError }
+
+// sendLayout broadcasts a one-row machine layout the way MWB does: one
+// Matrix packet per slot, flags on the last.
+func sendLayout(h *network.Handler, names ...string) {
+	for slot := uint32(1); slot <= 4; slot++ {
+		n := ""
+		if int(slot) <= len(names) {
+			n = names[slot-1]
+		}
+		pkt := &protocol.Packet{Type: protocol.Matrix, Src: slot}
+		pkt.SetMachineName(n)
+		h.HandlePacket(pkt)
+	}
+}
+
+func inOrder(t *testing.T, calls []string, prefixes ...string) {
+	t.Helper()
+	at := -1
+	for _, p := range prefixes {
+		i := -1
+		for j := at + 1; j < len(calls); j++ {
+			if strings.HasPrefix(calls[j], p) {
+				i = j
+				break
+			}
+		}
+		if i < 0 {
+			t.Fatalf("want %q after position %d in %v", p, at, calls)
+		}
+		at = i
+	}
+}
+
+func TestRunnerWaitsForMatrixThenArmsRightEdge(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true})
+	s := x.current()
+	x.connect()
+
+	// The runner asks for its give-up timer only once it is waiting.
+	x.waitUntil("the edge wait to start", func() bool { return x.timers.count() == 1 })
+	if n := x.opens.Load(); n != 0 {
+		t.Fatalf("opened the portal %d times before the layout said where the peer is", n)
+	}
+
+	sendLayout(x.h, "linux", "WINPC")
+	x.waitCalls(s, "Enable", 1)
+	inOrder(t, s.log(), "Zones", "SetBarriers(set=9, (1920,0)-(1920,1079) id=1)", "EISFD", "dialEI(7)", "Enable")
+	if strings.HasPrefix(x.lastError(), "capture:") {
+		t.Errorf("LastError = %q after a good arm", x.lastError())
+	}
+}
+
+func TestRunnerUsesControlEdgeOverride(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "left"})
+	s := x.current()
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+	inOrder(t, s.log(), "SetBarriers(set=9, (0,0)-(0,1079) id=1)", "EISFD", "Enable")
+	if n := x.timers.count(); n != 0 {
+		t.Errorf("waited for a layout (%d timers) despite control_edge", n)
+	}
+}
+
+func TestRunnerReportsUnknownEdge(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true})
+	s := x.current()
+	sendLayout(x.h, "linux", "other", "WINPC") // WINPC is not next to us
+	x.connect()
+	x.waitUntil("the edge wait to start", func() bool { return x.timers.count() == 1 })
+	x.timers.fire(0)
+	x.waitUntil("LastError", func() bool { return x.lastError() != "" })
+
+	if got, want := x.lastError(), "capture: cannot tell which edge leads to WINPC; set control_edge"; got != want {
+		t.Errorf("LastError = %q, want %q", got, want)
+	}
+	if n := x.opens.Load(); n != 0 {
+		t.Errorf("opened the portal %d times without an edge", n)
+	}
+	if has(s.log(), "Enable") {
+		t.Errorf("armed without an edge: %v", s.log())
+	}
+}
+
+// A layout that arrives after the give-up still arms, and clears the error.
+func TestRunnerArmsWhenALateLayoutNamesTheEdge(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true})
+	s := x.current()
+	x.connect()
+	x.waitUntil("the edge wait to start", func() bool { return x.timers.count() == 1 })
+	x.timers.fire(0)
+	x.waitUntil("LastError", func() bool { return x.lastError() != "" })
+
+	sendLayout(x.h, "WINPC", "linux")
+	x.waitCalls(s, "Enable", 1)
+	inOrder(t, s.log(), "SetBarriers(set=9, (0,0)-(0,1079) id=1)", "Enable")
+	x.waitUntil("LastError to clear", func() bool { return x.lastError() == "" })
+}
+
+func TestRunnerPersistsNewToken(t *testing.T) {
+	s := newFakeSession(hdLeft)
+	s.token = "t2"
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right", CaptureRestoreToken: "t1"}, s)
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+
+	if len(x.tokens) != 1 || x.tokens[0] != "t1" {
+		t.Errorf("open was given tokens %q, want [t1]", x.tokens)
+	}
+	b, err := os.ReadFile(x.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `capture_restore_token = "t2"`) {
+		t.Errorf("saved config lacks the new token:\n%s", b)
+	}
+	if got := x.app.captureSettings().token; got != "t2" {
+		t.Errorf("in-memory token = %q, want t2", got)
+	}
+}
+
+// R11: no token back means the dialog's remember option was not ticked; the
+// stale token must go, so the next start does not present a dead one.
+func TestRunnerClearsTokenWhenNoneReturned(t *testing.T) {
+	s := newFakeSession(hdLeft)
+	s.token = ""
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right", CaptureRestoreToken: "t1"}, s)
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+
+	b, err := os.ReadFile(x.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "capture_restore_token") {
+		t.Errorf("saved config still has a token:\n%s", b)
+	}
+}
+
+func TestRunnerConsentDenied(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	x.openErr = fmt.Errorf("capture: Start: %w", capture.ErrConsentDenied)
+	x.connect()
+	x.waitUntil("LastError", func() bool { return x.lastError() != "" })
+	if got, want := x.lastError(), "capture: permission denied in the portal dialog"; got != want {
+		t.Errorf("LastError = %q, want %q", got, want)
+	}
+
+	// A reconnect must not ask again. connected decides synchronously, so
+	// "no session started" is checked directly rather than by racing a
+	// goroutine to the opener.
+	x.r.disconnected()
+	x.connect()
+	x.r.mu.Lock()
+	started := x.r.cur != nil
+	x.r.mu.Unlock()
+	if started {
+		t.Fatal("a reconnect after a denial started a capture session")
+	}
+	x.r.wait()
+	if n := x.opens.Load(); n != 1 {
+		t.Fatalf("opened %d times after a denial and a reconnect, want 1", n)
+	}
+
+	// Flipping the toggle on again is the user asking for the dialog.
+	x.mu.Lock()
+	x.openErr = nil
+	x.mu.Unlock()
+	if err := x.app.SetControlWindows(true); err != nil {
+		t.Fatal(err)
+	}
+	x.waitCalls(x.current(), "Enable", 1)
+	if n := x.opens.Load(); n != 2 {
+		t.Errorf("opens = %d after SetControlWindows(true), want 2", n)
+	}
+}
+
+func TestRunnerRearmsOnZonesChanged(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	s := x.current()
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+	before := len(s.log())
+
+	s.signals <- capture.Signal{Kind: capture.ZonesChanged, ZoneSet: 10}
+	x.waitCalls(s, "Enable", 2)
+	tail := s.log()[before:]
+	want := []string{"Disable", "Zones", "SetBarriers(set=9, (1920,0)-(1920,1079) id=1)", "Enable"}
+	if strings.Join(tail, "|") != strings.Join(want, "|") {
+		t.Errorf("re-arm calls = %v, want %v", tail, want)
+	}
+}
+
+func TestRunnerRearmsOnDisplayChange(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	s := x.current()
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+	before := len(s.log())
+
+	x.r.SetMapper(input.Mapper{})
+	x.waitCalls(s, "Enable", 2)
+	inOrder(t, s.log()[before:], "Disable", "Zones", "SetBarriers", "Enable")
+}
+
+// activate drives one capture into the peer: KWin's StartEmulating, then the
+// portal's Activated just past the right edge of hdLeft.
+func (x *harness) activate(s *fakeSession, id uint32, y float64) {
+	x.t.Helper()
+	x.ei.events <- ei.Event{Kind: ei.StartEmulating, Sequence: id}
+	s.signals <- capture.Signal{Kind: capture.Activated, ActivationID: id, X: 1925, Y: y}
+	x.waitDir(network.DirHereRemote)
+}
+
+func TestRunnerTearsDownOnPeerLoss(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	s := x.current()
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+	x.activate(s, 5, 540)
+	before := len(s.log())
+
+	x.r.disconnected()
+
+	done := make(chan struct{})
+	go func() { x.r.wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a capture goroutine outlived the connection")
+	}
+	tail := s.log()[before:]
+	inOrder(t, tail, "Release(5, 1918, ", "Disable", "Close", "closeEI")
+	pk := x.peer.packets()
+	if last := pk[len(pk)-1]; last.Type != protocol.HideMouse || last.Des != testRemoteID {
+		t.Errorf("last packet = type %v des %#x, want HideMouse to %#x", last.Type, last.Des, testRemoteID)
+	}
+	x.h.Do(func() {
+		if x.m.Capture != nil || x.m.Ctrl != nil || x.m.Dir() != network.DirLocal {
+			t.Errorf("machine still attached after teardown: capture %v, ctrl %v, dir %v", x.m.Capture, x.m.Ctrl, x.m.Dir())
+		}
+	})
+}
+
+// A capture KWin started but whose signals are still queued when the link
+// drops must still be released: the teardown feeds the queue to the machine
+// before ending it.
+func TestRunnerDrainsQueuedCaptureOnTeardown(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	s := newFakeSession(hdLeft)
+	e := newFakeEI()
+	a := &armedSession{
+		sess:    s,
+		events:  e.events,
+		closeEI: func() error { s.record("closeEI"); return nil },
+		ctl:     &sessionControl{s: s},
+		edge:    input.EdgeRight,
+		zone:    hdLeft,
+		ctrl:    &network.Controller{Peer: x.peer, Des: testRemoteID, Mapper: zoneMapper(hdLeft)},
+	}
+	x.r.install(a)
+	e.events <- ei.Event{Kind: ei.StartEmulating, Sequence: 5}
+	s.signals <- capture.Signal{Kind: capture.Activated, ActivationID: 5, X: 1925, Y: 540}
+
+	x.r.teardown(a, finalPeerLost)
+
+	inOrder(t, s.log(), "Release(5, 1918, ", "Close", "closeEI")
+}
+
+func TestShutdownSendsByeBye(t *testing.T) {
+	a := newApp("", &config.Config{Host: "10.0.0.5", Port: 15100}, state.NewStore())
+	c := &recordingConn{closed: make(chan struct{})}
+	if !a.adopt(c, 0) {
+		t.Fatal("adopt refused a connection")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go a.closeOnCancel(ctx)
+	cancel()
+	select {
+	case <-c.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("connection not closed after the root context ended")
+	}
+	got := c.events()
+	want := []string{"send ByeBye src=4242 des=255", "close"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("connection saw %v, want %v", got, want)
+	}
+}
+
+// recordingConn is a live connection as app sees it: it can send and close.
+type recordingConn struct {
+	mu     sync.Mutex
+	log    []string
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *recordingConn) SendPacket(p *protocol.Packet) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.log = append(c.log, fmt.Sprintf("send %v src=%d des=%d", typeName(p.Type), p.Src, p.Des))
+	return nil
+}
+func (c *recordingConn) LocalMachineID() uint32 { return testLocalID }
+func (c *recordingConn) Close() error {
+	c.mu.Lock()
+	c.log = append(c.log, "close")
+	c.mu.Unlock()
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+func (c *recordingConn) events() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.log...)
+}
+
+func typeName(t protocol.PackageType) string {
+	if t == protocol.ByeBye {
+		return "ByeBye"
+	}
+	return fmt.Sprintf("type%d", t)
+}
+
+func TestToggleOffClosesSession(t *testing.T) {
+	s, next := newFakeSession(hdLeft), newFakeSession(hdLeft)
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"}, s, next)
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+
+	if err := x.app.SetControlWindows(false); err != nil {
+		t.Fatal(err)
+	}
+	inOrder(t, s.log(), "Enable", "Disable", "Close", "closeEI")
+	cfg, err := config.Load(x.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ControlWindows {
+		t.Error("config saved with control_windows = true after toggling off")
+	}
+	// The machine is latched off: a straggling activation is not entered.
+	x.h.Do(func() {
+		if x.m.Capture != nil {
+			t.Error("machine still holds the closed session")
+		}
+	})
+
+	// And on again builds a new session on the live connection.
+	if err := x.app.SetControlWindows(true); err != nil {
+		t.Fatal(err)
+	}
+	x.waitUntil("a second open", func() bool { return x.opens.Load() == 2 })
+	x.waitCalls(next, "Enable", 1)
+}
+
+func TestRunnerNeverOpensWhenControlWindowsOff(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: false})
+	sendLayout(x.h, "linux", "WINPC")
+	x.connect()
+	x.r.SetMapper(input.Mapper{})
+	x.r.disconnected()
+	x.connect()
+	x.r.wait() // nothing may be running at all
+	if n := x.opens.Load(); n != 0 {
+		t.Fatalf("opened the portal %d times with control_windows = false", n)
+	}
+	if n := x.timers.count(); n != 0 {
+		t.Fatalf("started %d timers with control_windows = false", n)
+	}
+}
+
+// Disabled while nothing is captured means the backend gave up on an idle
+// session; the machine leaves that to the runner, which re-enables after a
+// back-off rather than at once.
+func TestRunnerReenablesAfterIdleDisabled(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	s := x.current()
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+
+	s.signals <- capture.Signal{Kind: capture.Disabled}
+	x.waitUntil("a retry timer", func() bool { return x.timers.count() == 1 })
+	if count(s.log(), "Enable") != 1 {
+		t.Fatalf("re-enabled before the back-off: %v", s.log())
+	}
+	if d := x.timers.durs[0]; d <= 0 {
+		t.Errorf("back-off = %v, want a real delay", d)
+	}
+	x.timers.fire(0)
+	x.waitCalls(s, "Enable", 2)
+}
+
+// A re-arm enables the barrier itself, so a re-enable still pending from an
+// earlier idle Disabled must be dropped: a second Enable plus OnArmed would
+// wipe the Machine's memory of released activations.
+func TestRunnerRearmDropsPendingReenable(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	s := x.current()
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+
+	s.signals <- capture.Signal{Kind: capture.Disabled}
+	x.waitUntil("a retry timer", func() bool { return x.timers.count() == 1 })
+	s.signals <- capture.Signal{Kind: capture.ZonesChanged}
+	x.waitCalls(s, "Enable", 2)
+
+	// Offer the stale tick while the runner goes round its loop several
+	// more times; it must never take it.
+	taken := x.timers.fireAsync(0)
+	for i := 3; i <= 10; i++ {
+		s.signals <- capture.Signal{Kind: capture.ZonesChanged}
+		x.waitCalls(s, "Enable", i)
+	}
+	select {
+	case <-taken:
+		t.Fatal("the runner acted on a re-enable the re-arm superseded")
+	default:
+	}
+	if n := count(s.log(), "Enable"); n != 10 {
+		t.Errorf("Enable called %d times, want 10 (one per arm)", n)
+	}
+}
+
+// An arm that fails while the peer is still connected must not touch the
+// direction: if Windows is driving this machine, it still is.
+func TestRunnerFailedArmKeepsRemoteHere(t *testing.T) {
+	s := newFakeSession(hdLeft)
+	s.failed = []uint32{1} // the portal rejects the barrier
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"}, s)
+	x.h.HandlePacket(&protocol.Packet{Type: protocol.MachineSwitched, Des: protocol.IDAll})
+	x.waitDir(network.DirRemoteHere)
+
+	x.connect()
+	x.waitCalls(s, "Close", 1)
+	x.r.wait()
+	if !strings.HasPrefix(x.lastError(), "capture: ") {
+		t.Errorf("LastError = %q, want a capture: failure", x.lastError())
+	}
+	x.h.Do(func() {
+		if d := x.m.Dir(); d != network.DirRemoteHere {
+			t.Errorf("Dir() = %v after a failed arm, want remote-here", d)
+		}
+	})
+}
+
+// R10: the entry point and delta scaling use the screen the barrier sits on,
+// not the whole desktop.
+func TestRunnerControllerUsesTheArmedZone(t *testing.T) {
+	left := capture.Zone{W: 1920, H: 1080}
+	right := capture.Zone{X: 1920, W: 2560, H: 1440}
+	s := newFakeSession(left, right)
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"}, s)
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+	inOrder(t, s.log(), "SetBarriers(set=9, (4480,0)-(4480,1439) id=1)")
+
+	x.ei.events <- ei.Event{Kind: ei.StartEmulating, Sequence: 3}
+	s.signals <- capture.Signal{Kind: capture.Activated, ActivationID: 3, X: 4490, Y: 720}
+	x.waitDir(network.DirHereRemote)
+
+	pk := x.peer.packets()
+	if len(pk) == 0 {
+		t.Fatal("no entry packet")
+	}
+	entry := pk[0]
+	zr := display.Rect{X: 1920, W: 2560, H: 1440}
+	wantX, wantY := input.NewMapper(zr, zr).SwitchPoint(input.EdgeRight, 65509, 32767)
+	if entry.Type != protocol.Mouse || entry.Des != testRemoteID || entry.Src != testLocalID {
+		t.Fatalf("entry = type %v src %d des %#x, want Mouse %d -> %#x", entry.Type, entry.Src, entry.Des, testLocalID, testRemoteID)
+	}
+	if entry.Mouse.X != wantX || entry.Mouse.Y != wantY {
+		t.Errorf("entry at (%d, %d), want (%d, %d) over the 2560x1440 zone", entry.Mouse.X, entry.Mouse.Y, wantX, wantY)
+	}
+}
+
+// The ei connection dying ends the session; the runner builds a new one after
+// a back-off instead of leaving reverse control dead until a reconnect.
+func TestRunnerRebuildsAfterEIDisconnect(t *testing.T) {
+	first, second := newFakeSession(hdLeft), newFakeSession(hdLeft)
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"}, first, second)
+	x.connect()
+	x.waitCalls(first, "Enable", 1)
+
+	x.ei.events <- ei.Event{Kind: ei.Disconnected, Explanation: "gone"}
+	x.waitCalls(first, "Close", 1)
+	x.waitUntil("a rebuild timer", func() bool { return x.timers.count() == 1 })
+	if n := x.opens.Load(); n != 1 {
+		t.Fatalf("reopened before the back-off (%d opens)", n)
+	}
+	x.timers.fire(0)
+	x.waitCalls(second, "Enable", 1)
+}
+
+// SetControlWindows needs somewhere to persist; --fake mode has nowhere.
+func TestSetControlWindowsRefusedWithoutAConfig(t *testing.T) {
+	a := newApp(filepath.Join(t.TempDir(), "config.toml"), nil, state.NewStore())
+	if err := a.SetControlWindows(true); err == nil {
+		t.Error("SetControlWindows succeeded with no config")
+	}
+	b := newApp("", &config.Config{Host: "h"}, state.NewStore())
+	if err := b.SetControlWindows(true); err == nil {
+		t.Error("SetControlWindows succeeded in --fake mode")
+	}
+}

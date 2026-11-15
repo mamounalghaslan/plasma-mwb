@@ -24,6 +24,17 @@ type mapperSink interface {
 	SetMapper(input.Mapper)
 }
 
+// mapperSinks fans a republished mapper out to several sinks: the handler,
+// which maps injected input with it, and the capture runner, which re-arms the
+// barrier on any layout change.
+type mapperSinks []mapperSink
+
+func (s mapperSinks) SetMapper(m input.Mapper) {
+	for _, sink := range s {
+		sink.SetMapper(m)
+	}
+}
+
 // watchDisplays re-samples the display layout on every tick and republishes the
 // mapper whenever it differs from the last one published.
 //

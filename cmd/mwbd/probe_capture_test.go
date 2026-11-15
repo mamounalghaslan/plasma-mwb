@@ -32,6 +32,10 @@ type fakeSession struct {
 	disableErr  error
 	signals     chan capture.Signal
 	closeSignal sync.Once
+
+	// poke, when set, is nudged after every recorded call so a test can wait
+	// for a call without sleeping.
+	poke chan struct{}
 }
 
 func newFakeSession(zones ...capture.Zone) *fakeSession {
@@ -44,8 +48,14 @@ func newFakeSession(zones ...capture.Zone) *fakeSession {
 
 func (f *fakeSession) record(format string, a ...any) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.calls = append(f.calls, fmt.Sprintf(format, a...))
+	f.mu.Unlock()
+	if f.poke != nil {
+		select {
+		case f.poke <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (f *fakeSession) log() []string {
