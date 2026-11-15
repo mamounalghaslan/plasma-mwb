@@ -150,3 +150,38 @@ func isValidUTF8(s string) bool {
 	}
 	return true
 }
+
+func TestLoadAutoConnectDefaultsToTrue(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "host = \"10.0.0.5\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.ConnectOnStart() {
+		t.Error("ConnectOnStart() = false for a config with no autoconnect key, want true")
+	}
+}
+
+func TestLoadAutoConnectFalse(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "host = \"10.0.0.5\"\nautoconnect = false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ConnectOnStart() {
+		t.Error("ConnectOnStart() = true with autoconnect = false, want false")
+	}
+}
+
+func TestSavePreservesAutoConnectFalse(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	off := false
+	if err := Save(path, &Config{Host: "10.0.0.5", Port: 15100, AutoConnect: &off}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ConnectOnStart() {
+		t.Error("autoconnect = false was lost across Save and Load")
+	}
+}

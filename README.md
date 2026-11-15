@@ -98,6 +98,7 @@ expose:
 | `host` | The Windows machine, by hostname or IP. Also set by the widget. |
 | `name` | This machine's name in Mouse Without Borders. Defaults to the system hostname, truncated to the 15 bytes MWB puts on the wire. Also set by the widget. |
 | `port` | The MWB **base** port, default `15100`. The daemon connects on `port + 1`, so the default dials `15101` — set the base port here, not the message port. |
+| `autoconnect` | Set to `false` to start disconnected and wait for you to press Connect in the widget. Defaults to `true`. Setting a host from the widget still connects, since that is an explicit action. |
 | `target_screen` | Confine the remote pointer to one output (a connector name such as `HDMI-A-1`) instead of the whole desktop. Unset means the whole desktop. |
 
 Never put the security key in this file: `mwbd` **refuses to load** a

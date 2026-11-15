@@ -21,6 +21,17 @@ type Config struct {
 	Name         string `toml:"name"`
 	Port         int    `toml:"port"`
 	TargetScreen string `toml:"target_screen"`
+
+	// AutoConnect is nil when the file does not say, which means true. A pointer
+	// keeps "unset" distinct from an explicit false, so a Config built in code
+	// without this field still connects on start.
+	AutoConnect *bool `toml:"autoconnect,omitempty"`
+}
+
+// ConnectOnStart reports whether the daemon should dial the host as soon as it
+// starts, rather than waiting for the widget to call Connect.
+func (c *Config) ConnectOnStart() bool {
+	return c.AutoConnect == nil || *c.AutoConnect
 }
 
 // fileConfig mirrors Config plus the forbidden key field, so a stale key is
@@ -30,6 +41,7 @@ type fileConfig struct {
 	Name         string `toml:"name"`
 	Port         int    `toml:"port"`
 	TargetScreen string `toml:"target_screen"`
+	AutoConnect  *bool  `toml:"autoconnect"`
 	Key          string `toml:"key"`
 }
 
@@ -90,6 +102,7 @@ func Load(path string) (*Config, error) {
 		Name:         fc.Name,
 		Port:         fc.Port,
 		TargetScreen: fc.TargetScreen,
+		AutoConnect:  fc.AutoConnect,
 	}
 	if cfg.Host == "" {
 		return nil, fmt.Errorf("config: host is required")

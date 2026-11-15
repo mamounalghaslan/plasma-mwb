@@ -49,7 +49,7 @@ func newApp(cfgPath string, cfg *config.Config, store *state.Store) *app {
 	return &app{
 		cfgPath: cfgPath,
 		cfg:     cfg,
-		enabled: cfg != nil,
+		enabled: cfg != nil && cfg.ConnectOnStart(),
 		store:   store,
 		kick:    make(chan struct{}, 1),
 	}

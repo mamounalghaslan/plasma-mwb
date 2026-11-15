@@ -394,3 +394,18 @@ func TestSetConfigOnAFreshConfigKeepsAName(t *testing.T) {
 		t.Errorf("persisted name = %q, want %q", cfg.Name, config.DefaultName())
 	}
 }
+
+func TestNewAppStartsDisabledWhenAutoConnectIsOff(t *testing.T) {
+	off := false
+	a := newApp("", &config.Config{Host: "10.0.0.5", AutoConnect: &off}, state.NewStore())
+	if _, enabled, _ := a.snapshot(); enabled {
+		t.Error("app is enabled on start despite autoconnect = false")
+	}
+}
+
+func TestNewAppStartsEnabledByDefault(t *testing.T) {
+	a := newApp("", &config.Config{Host: "10.0.0.5"}, state.NewStore())
+	if _, enabled, _ := a.snapshot(); !enabled {
+		t.Error("app is disabled on start with no autoconnect setting")
+	}
+}
