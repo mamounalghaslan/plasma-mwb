@@ -169,7 +169,16 @@ func (h *Handler) HandlePacket(pkt *protocol.Packet) {
 		// arrives a few milliseconds ahead of the first input packet, so this
 		// is the earliest notice the daemon gets. Other machines' switches are
 		// not ours to act on.
+		//
+		// While this machine drives the peer the announcement is not a
+		// takeover: Windows may announce our own entry, and treating that as
+		// a takeover would bounce control straight back on every crossing.
+		// Only a Mouse packet addressed to us hands control back then.
 		if pkt.Des == h.localMachineID() || pkt.Des == protocol.IDAll {
+			if h.machine().Dir() == DirHereRemote {
+				slog.Debug("ignoring MachineSwitched while driving the peer", "des", pkt.Des)
+				return
+			}
 			h.machine().OnPeerInput()
 		}
 	case protocol.Hello, protocol.Awake, protocol.HandshakeAck:
@@ -237,8 +246,9 @@ func (h *Handler) localMachineID() uint32 {
 
 // focusFromInput moves the direction to DirRemoteHere because input arrived.
 // Input only reaches the active machine, so its arrival is proof — including
-// while we drive the peer, where it means the peer's user reached their own
-// edge and took control back.
+// while we drive the peer, where handleMouse lets only a Mouse packet
+// addressed to us through: the peer's user reached their own edge and took
+// control back.
 //
 // It is suppressed briefly after a hand-back. The peer keeps sending for a
 // moment after being asked to take control, and those stragglers would
@@ -259,6 +269,13 @@ func (h *Handler) focusFromInput() bool {
 }
 
 func (h *Handler) handleMouse(pkt *protocol.Packet) {
+	// While we drive the peer, a Mouse packet addressed to us is the peer's
+	// user crossing back: the one packet that is a takeover. Anything else
+	// is not ours.
+	if h.machine().Dir() == DirHereRemote && pkt.Des != h.localMachineID() {
+		slog.Debug("dropping peer mouse packet not addressed to us while driving the peer", "des", pkt.Des)
+		return
+	}
 	if !h.focusFromInput() {
 		return
 	}
@@ -413,6 +430,11 @@ func (h *Handler) switchesAt(edge input.Edge) bool {
 }
 
 func (h *Handler) handleKeyboard(pkt *protocol.Packet) {
+	// Keys are never a takeover: only the peer's pointer crossing back is.
+	if h.machine().Dir() == DirHereRemote {
+		slog.Debug("dropping peer keyboard packet while driving the peer")
+		return
+	}
 	if !h.focusFromInput() {
 		return
 	}

@@ -94,6 +94,17 @@ type Machine struct {
 	// so nothing may arm it or drive the peer from it.
 	off bool
 
+	// released lists the most recent activation ids this machine released or
+	// handed over. The portal's Activated trails ei by a few frames, so a
+	// capture released early (R12) can still have its Activated in flight;
+	// it must be released again, not entered. It also tells a stale
+	// Deactivated from the escape hatch.
+	released []uint32
+	// halted is set when the peer or the ei connection is gone: an Activated
+	// with no fresh StartEmulating behind it belongs to the old session.
+	// Cleared by a StartEmulating, OnArmed or SetCaptureEnabled(true).
+	halted bool
+
 	// observe is the owning Handler's hook, called after OnChange.
 	observe func(Direction)
 }
@@ -127,10 +138,67 @@ func (m *Machine) dropPending() {
 	m.pending = nil
 }
 
+// maxReleased bounds the released-id history. Only the last few captures can
+// still have signals in flight.
+const maxReleased = 16
+
+func (m *Machine) markReleased(id uint32) {
+	if m.wasReleased(id) {
+		return
+	}
+	if len(m.released) == maxReleased {
+		m.released = append(m.released[:0], m.released[1:]...)
+	}
+	m.released = append(m.released, id)
+}
+
+func (m *Machine) wasReleased(id uint32) bool {
+	for _, r := range m.released {
+		if r == id {
+			return true
+		}
+	}
+	return false
+}
+
+// forgetReleased drops id from the history: a StartEmulating carrying it is
+// a new capture (a rebuilt session may reuse ids).
+func (m *Machine) forgetReleased(id uint32) {
+	for i, r := range m.released {
+		if r == id {
+			m.released = append(m.released[:i], m.released[i+1:]...)
+			return
+		}
+	}
+}
+
+// OnArmed tells the machine a freshly built session has been armed: no signal
+// from an earlier session can be pending any more. Optional with KWin, whose
+// StartEmulating precedes Activated and re-opens the gate by itself.
+func (m *Machine) OnArmed() {
+	m.halted = false
+	m.released = nil
+}
+
+// refuseEntry says why an activation must not drive the peer, or "".
+func (m *Machine) refuseEntry(id uint32) string {
+	switch {
+	case m.off:
+		return "control_windows is off"
+	case m.Ctrl == nil || m.Ctrl.Peer == nil:
+		return "no peer to drive"
+	case m.wasReleased(id):
+		return "capture already released"
+	case m.halted:
+		return "session ended"
+	}
+	return ""
+}
+
 // OnActivated handles the portal's Activated: the pointer crossed the barrier
 // at (x, y), global compositor coordinates just past the edge.
 func (m *Machine) OnActivated(id uint32, x, y float64) {
-	if !m.capturing() {
+	if m.Capture == nil {
 		return
 	}
 	if m.Zone.W == 0 || m.Zone.H == 0 {
@@ -141,20 +209,36 @@ func (m *Machine) OnActivated(id uint32, x, y float64) {
 		return
 	}
 	cx, cy := m.clampToZone(x, y)
-	switch m.dir {
-	case DirRemoteHere:
+	if m.dir == DirRemoteHere {
 		// The barrier was hit just before Windows took over and the signal
 		// was in flight. Windows owns input now; give the pointer back where
 		// it is rather than let KWin hold it.
 		slog.Debug("activation while the peer drives us; releasing", "id", id)
 		m.release(id, cx, cy)
+		m.markReleased(id)
 		m.dropPending()
 		m.emulating = false
 		return
-	case DirHereRemote:
+	}
+	if why := m.refuseEntry(id); why != "" {
+		// KWin is holding the pointer for a capture we cannot or must not
+		// drive: hand it straight back just inside our edge.
+		slog.Debug("not entering the peer; releasing the capture", "id", id, "reason", why)
+		rx, ry := m.insideEdge(cx, cy)
+		m.release(id, rx, ry)
+		m.markReleased(id)
+		if m.dir != DirHereRemote && id == m.activationID {
+			m.emulating = false
+			m.dropPending()
+		}
+		return
+	}
+	if m.dir == DirHereRemote {
 		// A second activation without a deactivation should not happen.
-		// Close the first session cleanly so nothing stays held on the peer.
+		// Close the first session cleanly so nothing stays held on the peer,
+		// and remember its id so a late Deactivated for it is seen as stale.
 		m.leave()
+		m.markReleased(m.activationID)
 	}
 
 	nx := int32((cx - float64(m.Zone.X)) * absMax / float64(m.Zone.W))
@@ -181,8 +265,20 @@ func (m *Machine) OnActivated(id uint32, x, y float64) {
 // OnDeactivated handles the portal's Deactivated: the compositor ended the
 // capture (KWin's Meta+Shift+Escape lands here). The capture is already over
 // and the session stays enabled, so there is nothing to Release or Enable.
+//
+// A Deactivated for a capture we already released can arrive after the next
+// capture has started; it must not touch the new one. While driving the peer
+// any other id is honoured, because the escape hatch must always work.
 func (m *Machine) OnDeactivated(id uint32) {
 	if !m.capturing() {
+		return
+	}
+	stale := id != m.activationID
+	if m.dir == DirHereRemote {
+		stale = stale && m.wasReleased(id)
+	}
+	if stale {
+		slog.Debug("ignoring Deactivated for an earlier capture", "id", id, "current", m.activationID)
 		return
 	}
 	m.emulating = false
@@ -221,8 +317,11 @@ func (m *Machine) OnCaptureEvent(ev ei.Event) error {
 	switch ev.Kind {
 	case ei.Disconnected:
 		m.forceLocal()
+		m.halted = true
 		return ErrCaptureDisconnected
 	case ei.StartEmulating:
+		m.halted = false
+		m.forgetReleased(ev.Sequence)
 		m.emulating = true
 		if m.dir != DirHereRemote {
 			m.activationID = ev.Sequence
@@ -298,6 +397,7 @@ func (m *Machine) returnLocal() {
 	x, y := m.returnPoint()
 	m.leave()
 	m.release(m.activationID, x, y)
+	m.markReleased(m.activationID)
 	m.emulating = false
 	m.setDir(DirLocal)
 }
@@ -319,9 +419,11 @@ func (m *Machine) OnPeerInput() {
 				slog.Debug("releasing held input on takeover failed", "err", err)
 			}
 			m.release(m.activationID, x, y)
+			m.markReleased(m.activationID)
 		case m.emulating:
 			x, y := m.edgeMidpoint()
 			m.release(m.activationID, x, y)
+			m.markReleased(m.activationID)
 		}
 		m.emulating = false
 		m.dropPending()
@@ -348,6 +450,7 @@ func (m *Machine) OnPeerLost() {
 		m.forceLocal()
 		m.disable()
 	}
+	m.halted = true
 	m.setDir(DirLocal)
 }
 
@@ -361,7 +464,10 @@ func (m *Machine) OnPeerLost() {
 // is still driving this machine.
 func (m *Machine) SetCaptureEnabled(on bool) {
 	if on {
+		// The daemon builds a new session for this; nothing from the old
+		// one can be pending.
 		m.off = false
+		m.OnArmed()
 		return
 	}
 	if m.capturing() {
@@ -381,10 +487,12 @@ func (m *Machine) forceLocal() {
 		x, y := m.returnPoint()
 		m.leave()
 		m.release(m.activationID, x, y)
+		m.markReleased(m.activationID)
 		m.setDir(DirLocal)
 	case m.emulating:
 		x, y := m.edgeMidpoint()
 		m.release(m.activationID, x, y)
+		m.markReleased(m.activationID)
 	}
 	m.emulating = false
 	m.dropPending()

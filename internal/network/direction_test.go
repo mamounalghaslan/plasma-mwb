@@ -609,6 +609,9 @@ func TestReactivationWhileHereRemoteLeavesFirst(t *testing.T) {
 	}
 	h.wantChanges(t, DirHereRemote)
 
+	h.m.OnDeactivated(1) // late, for the superseded capture
+	h.wantDir(t, DirHereRemote)
+
 	pushTo(t, h, -5000, 0)
 	if r := h.cap.releases(); len(r) != 1 || r[0].id != 2 {
 		t.Errorf("releases = %+v, want one for activation 2", r)
@@ -627,7 +630,8 @@ func TestCaptureToggleOffWhileHereRemote(t *testing.T) {
 	}
 	h.wantOps(t, "release", "disable")
 
-	// The session is going away: late signals must not drive the peer.
+	// The session is going away: a late activation must not drive the peer,
+	// and must not leave KWin holding the pointer either.
 	before := len(h.peer.sent)
 	h.m.OnActivated(2, 1925, 300)
 	h.feed(t, motion(5, 0))
@@ -635,11 +639,13 @@ func TestCaptureToggleOffWhileHereRemote(t *testing.T) {
 	if len(h.peer.sent) != before {
 		t.Error("drove the peer after control_windows was turned off")
 	}
+	h.wantOps(t, "release", "disable", "release")
+	wantRelease(t, h.cap.calls[2], 2, 1918, 300)
 
 	// Turning it back on lifts the latch but leaves arming to the daemon,
 	// which must place barriers and connect EIS before Enable.
 	h.m.SetCaptureEnabled(true)
-	h.wantOps(t, "release", "disable")
+	h.wantOps(t, "release", "disable", "release")
 	h.m.OnActivated(3, 1925, 300)
 	h.wantDir(t, DirHereRemote)
 }
@@ -727,7 +733,7 @@ func TestHandlerTakeoverFromHereRemote(t *testing.T) {
 	dh.m.OnActivated(1, 1925, 300)
 	dh.feed(t, button(input.BTN_LEFT, true))
 
-	enter(hd, 2000, 30000)
+	hd.HandlePacket(mouseTo(4242, 2000, 30000))
 
 	if got := hd.Machine().Dir(); got != DirRemoteHere {
 		t.Fatalf("Dir() = %v, want remote-here", got)
@@ -758,7 +764,8 @@ func TestHandlerDoesNotInjectWhileHereRemote(t *testing.T) {
 	dh.m.OnActivated(1, 1925, 300)
 	moves := len(dev.MouseMoves)
 
-	push(hd, 1, 1, 0) // a straggler inside the throttle window
+	// A straggler inside the throttle window, addressed to us.
+	hd.HandlePacket(mouseTo(4242, protocol.MoveMouseRelative+1, protocol.MoveMouseRelative))
 
 	if hd.Machine().Dir() != DirHereRemote {
 		t.Fatalf("Dir() = %v, want here-remote", hd.Machine().Dir())
@@ -766,4 +773,182 @@ func TestHandlerDoesNotInjectWhileHereRemote(t *testing.T) {
 	if len(dev.MouseMoves) != moves {
 		t.Error("injected a peer packet while driving the peer")
 	}
+}
+
+// mouseTo builds a WM_MOUSEMOVE from the peer addressed to des.
+func mouseTo(des uint32, x, y int32) *protocol.Packet {
+	pkt := &protocol.Packet{Type: protocol.Mouse, Src: peerID, Des: des}
+	pkt.Mouse.X, pkt.Mouse.Y = x, y
+	pkt.Mouse.DwFlags = protocol.WM_MOUSEMOVE
+	return pkt
+}
+
+// TestHandlerIgnoresMachineSwitchedWhileHereRemote: if Windows announces a
+// switch while we are driving it (for instance on our own entry), control
+// must not bounce straight back. Only a Mouse packet is a takeover.
+func TestHandlerIgnoresMachineSwitchedWhileHereRemote(t *testing.T) {
+	for _, des := range []uint32{4242, protocol.IDAll} {
+		hd, dh, _, dirs := handlerWithMachine(t)
+		dh.m.OnActivated(1, 1925, 300)
+		sent := len(dh.peer.sent)
+
+		hd.HandlePacket(machineSwitched(des))
+
+		if got := hd.Machine().Dir(); got != DirHereRemote {
+			t.Errorf("des %d: Dir() = %v, want here-remote", des, got)
+		}
+		if len(dh.peer.sent) != sent {
+			t.Errorf("des %d: sent %d packets to the peer", des, len(dh.peer.sent)-sent)
+		}
+		dh.wantOps(t)
+		if !reflect.DeepEqual(*dirs, []Direction{DirHereRemote}) {
+			t.Errorf("des %d: OnDirection calls = %v", des, *dirs)
+		}
+	}
+}
+
+func TestHandlerDropsKeyboardWhileHereRemote(t *testing.T) {
+	hd, dh, dev, _ := handlerWithMachine(t)
+	dh.m.OnActivated(1, 1925, 300)
+
+	pkt := &protocol.Packet{Type: protocol.Keyboard, Src: peerID, Des: 4242}
+	pkt.Keyboard.WVk = 0x41
+	hd.HandlePacket(pkt)
+
+	if got := hd.Machine().Dir(); got != DirHereRemote {
+		t.Errorf("Dir() = %v, want here-remote", got)
+	}
+	if len(dev.KeyDowns) != 0 {
+		t.Error("injected a key while driving the peer")
+	}
+	dh.wantOps(t)
+}
+
+func TestHandlerIgnoresMouseForOtherMachinesWhileHereRemote(t *testing.T) {
+	hd, dh, dev, _ := handlerWithMachine(t)
+	dh.m.OnActivated(1, 1925, 300)
+
+	hd.HandlePacket(mouseTo(9999, 2000, 30000))
+
+	if got := hd.Machine().Dir(); got != DirHereRemote {
+		t.Errorf("Dir() = %v, want here-remote", got)
+	}
+	if len(dev.MouseMoves) != 0 {
+		t.Error("injected a packet addressed to another machine")
+	}
+	dh.wantOps(t)
+}
+
+// TestForcedReleaseRefusesInFlightActivation: a forced exit releases the
+// capture KWin started (R12), but the portal's Activated for it lags behind
+// ei by a few frames. When it lands it must be released again, not entered.
+func TestForcedReleaseRefusesInFlightActivation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		force func(*dirHarness)
+		rearm func(*dirHarness)
+	}{
+		{"peer lost", func(h *dirHarness) { h.m.OnPeerLost() }, func(*dirHarness) {}},
+		{"disconnected", func(h *dirHarness) {
+			_ = h.m.OnCaptureEvent(ei.Event{Kind: ei.Disconnected})
+		}, func(*dirHarness) {}},
+		{"control_windows off", func(h *dirHarness) { h.m.SetCaptureEnabled(false) },
+			func(h *dirHarness) { h.m.SetCaptureEnabled(true) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDirHarness(originZone, input.EdgeRight)
+			h.feed(t, startEmulating(5), motion(3, 0))
+			tc.force(h)
+			h.m.OnActivated(5, 1925, 300)
+
+			h.wantDir(t, DirLocal)
+			h.wantChanges(t)
+			if len(h.peer.sent) != 0 {
+				t.Fatalf("sent %d packets for a released capture", len(h.peer.sent))
+			}
+			r := h.cap.releases()
+			if len(r) != 2 {
+				t.Fatalf("releases = %+v, want the forced one and the late activation's", r)
+			}
+			wantRelease(t, r[1], 5, 1918, 300)
+
+			// A fresh capture afterwards still works.
+			tc.rearm(h)
+			h.feed(t, startEmulating(6))
+			h.m.OnActivated(6, 1925, 300)
+			h.wantDir(t, DirHereRemote)
+			if len(h.peer.sent) != 1 {
+				t.Errorf("sent %d packets, want the entry move", len(h.peer.sent))
+			}
+		})
+	}
+}
+
+// TestActivationAfterPeerLossNeedsAFreshCapture: after a lost peer or a dead
+// ei connection, an Activated with no StartEmulating behind it belongs to the
+// old session and is released. A new emulation or OnArmed re-opens the gate.
+func TestActivationAfterPeerLossNeedsAFreshCapture(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnPeerLost()
+	h.m.OnActivated(3, 1925, 300)
+	h.wantDir(t, DirLocal)
+	h.wantOps(t, "disable", "release")
+
+	h.m.OnArmed()
+	h.m.OnActivated(4, 1925, 300)
+	h.wantDir(t, DirHereRemote)
+}
+
+func TestActivatedWithoutPeerIsReleased(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.Ctrl.Peer = nil
+	h.m.OnActivated(4, 1925, 300)
+	h.wantDir(t, DirLocal)
+	h.wantOps(t, "release")
+	wantRelease(t, h.cap.calls[0], 4, 1918, 300)
+}
+
+// TestStaleDeactivatedKeepsNewCapture: the user comes home and crosses again
+// quickly. ei delivers the new capture's start and motion before the portal
+// delivers the old capture's Deactivated, which must not wipe them.
+func TestStaleDeactivatedKeepsNewCapture(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnActivated(1, 1925, 300)
+	pushTo(t, h, -5000, 0)
+	h.wantDir(t, DirLocal)
+
+	h.feed(t, startEmulating(2), motion(10, 0), motion(5, 0))
+	h.m.OnDeactivated(1)
+	before := len(h.peer.sent)
+	h.m.OnActivated(2, 1925, 300)
+
+	tail := h.peer.sent[before:]
+	if len(tail) != 3 {
+		t.Fatalf("sent %d packets, want entry + 2 replayed moves", len(tail))
+	}
+	if tail[1].Mouse.X <= tail[0].Mouse.X || tail[2].Mouse.X <= tail[1].Mouse.X {
+		t.Errorf("replayed moves do not continue from the entry: %d, %d, %d",
+			tail[0].Mouse.X, tail[1].Mouse.X, tail[2].Mouse.X)
+	}
+}
+
+// TestStaleDeactivatedIgnoredWhileHereRemote: a Deactivated for a capture we
+// already released does not end the current one, but an unknown id still
+// does: the escape hatch must always work.
+func TestStaleDeactivatedIgnoredWhileHereRemote(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnActivated(1, 1925, 300)
+	pushTo(t, h, -5000, 0)
+	h.feed(t, startEmulating(2))
+	h.m.OnActivated(2, 1925, 300)
+	hidden := h.hideMice()
+
+	h.m.OnDeactivated(1)
+	h.wantDir(t, DirHereRemote)
+	if h.hideMice() != hidden {
+		t.Error("a stale Deactivated closed the current capture")
+	}
+
+	h.m.OnDeactivated(77)
+	h.wantDir(t, DirLocal)
 }
