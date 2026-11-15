@@ -77,11 +77,36 @@ applet's own config would be a second source of truth that silently drifts.
 The tray icon reflects the daemon's state, and the popup shows:
 
 - connection state, the peer's name, and how long the link has been up
-- a focus dot — green when input is being injected **here**, grey when it's
-  back on Windows
+- a focus dot with three states: green and "Here" while Windows drives this
+  machine, the theme's highlight colour and "Windows" while this machine drives
+  Windows, and grey while each machine uses its own input
 - the configured host and this machine's name
 - errors as they happen, in the widget rather than only in the journal
 - a connect/disconnect toggle and a route into settings
+
+### Controlling Windows from this machine
+
+By default the input only flows one way: the Windows machine can drive this
+one. To go the other way, open the widget's settings and tick **Let this machine
+control the Windows machine**. It takes effect at once, and is remembered
+across restarts (it is the `control_windows` key below).
+
+With it on, pushing the pointer through the screen edge that faces Windows
+hands this machine's mouse and keyboard over to it, and the dot turns to
+"Windows". This uses the desktop's InputCapture portal, so it needs Plasma 6.1
+or newer on Wayland.
+
+- **Permission.** Plasma asks for permission the first time. Tick the remember
+  option in that dialog so it is not asked again; without it the dialog comes
+  back every time the daemon starts.
+- **Escape hatch.** Press Meta+Shift+Escape to take the pointer back at any
+  time.
+- **Which edge.** The daemon works out which edge faces Windows from the
+  machine layout Mouse Without Borders shares. If it cannot, the widget says so
+  and suggests setting `control_edge`.
+- **Problems** are shown in the widget, prefixed `capture:`, with a hint: the
+  permission was refused (allow it, or turn the option off), the edge is
+  unknown (set `control_edge` in `config.toml`), or the portal is missing.
 
 The icon stays in the panel even when disconnected, deliberately: the one
 control that matters when the link is down is the one you cannot click on a
@@ -100,7 +125,7 @@ expose:
 | `port` | The MWB **base** port, default `15100`. The daemon connects on `port + 1`, so the default dials `15101` — set the base port here, not the message port. |
 | `autoconnect` | Set to `false` to start disconnected and wait for you to press Connect in the widget. Defaults to `true`. Setting a host from the widget still connects, since that is an explicit action. |
 | `target_screen` | Confine the remote pointer to one output (a connector name such as `HDMI-A-1`) instead of the whole desktop. Unset means the whole desktop. |
-| `control_windows` | Set to `true` to let this machine drive the Windows machine: a barrier is armed on the screen edge that leads to it, and pushing the pointer through hands this machine's mouse and keyboard over. Defaults to `false`. Plasma asks for permission once (tick the dialog's remember option, or it asks again on every start); Meta+Shift+Escape takes the pointer back at any time. Needs Plasma 6.1 or newer on Wayland. |
+| `control_windows` | Set to `true` to let this machine drive the Windows machine: a barrier is armed on the screen edge that leads to it, and pushing the pointer through hands this machine's mouse and keyboard over. Defaults to `false`. Also set by the widget's "Let this machine control the Windows machine" checkbox. Plasma asks for permission the first time; tick the remember option in that dialog so it is not asked again. Meta+Shift+Escape takes the pointer back at any time. Needs Plasma 6.1 or newer on Wayland. |
 | `control_edge` | Which edge leads to Windows: `left`, `right`, `top` or `bottom`. Unset means "work it out from the machine layout Mouse Without Borders shares"; set it if that fails. |
 | `capture_restore_token` | Written by the daemon after you approve the permission dialog, so it is not shown again. Delete the line to be asked again. |
 
@@ -127,12 +152,15 @@ Service `io.github.mamounalghaslan.PlasmaMwb`, path
 | `SetConfig` | `ss` | host, machine name. Persists and redials. Rejects an empty host |
 | `SetSecurityKey` | `s` | Writes to KWallet. **Write-only — there is no getter, by design** |
 | `ClearSecurityKey` | — | Removes it from the wallet |
+| `SetControlWindows` | `b` | Turns reverse control on or off: persists `control_windows` and starts or stops the capture session. Fails if no host is configured |
 | `State` | `s` | `disconnected`, `connecting`, `connected`, `error` |
 | `Configured` | `b` | True when a host **and** a key are both available |
 | `Host`, `MachineName`, `RemoteName` | `s` | |
 | `ConnectedSince` | `x` | Unix seconds; `0` when not connected |
-| `HasFocus` | `b` | True while input is being injected on this machine |
-| `LastError` | `s` | Empty when healthy |
+| `Direction` | `s` | Where input goes: `local` (each machine its own), `remote-here` (Windows drives this machine) or `here-remote` (this machine drives Windows) |
+| `HasFocus` | `b` | **Deprecated**, derived: true exactly when `Direction` is `remote-here`. Kept for one release so an older applet keeps working; use `Direction` |
+| `ControlWindows` | `b` | Mirrors `control_windows` in the config |
+| `LastError` | `s` | Empty when healthy. Reverse-control failures start with `capture:` (permission refused, unknown edge, portal unavailable) |
 
 All properties emit `PropertiesChanged`.
 
@@ -161,6 +189,11 @@ When working on the QML, remember that `plasmawindowed local.mwb` reads
 `~/.local/share/plasma/plasmoids/local.mwb`, **never** the source tree. Always
 `kpackagetool6 --type Plasma/Applet --upgrade plasmoid` first, or you will be
 testing the previously installed code.
+
+In `--fake` mode the directions cycle through `local`, `remote-here`,
+`here-remote` and a `capture:` error (a different one each lap), and
+`SetControlWindows` only flips the published property: nothing is written and
+no capture session starts.
 
 Note that `--fake` pins `Configured` to true. Anything that depends on the
 unconfigured state has to be exercised against a real daemon.
