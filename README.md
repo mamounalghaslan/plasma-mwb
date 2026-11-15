@@ -105,6 +105,9 @@ or newer on Wayland.
   second (Plasma's default timing; the daemon generates the repeats, as
   Windows does not repeat injected keys). Shift, Ctrl, Alt, Meta, Caps Lock and
   Num Lock do not repeat.
+- **Scrolling.** A mouse wheel scrolls Windows one notch per notch. Touchpad
+  scrolling sends one wheel notch for every 15 pixels of finger travel, the
+  Wayland convention, so it moves in notch-sized steps on Windows.
 - **Which edge.** The daemon works out which edge faces Windows from the
   machine layout Mouse Without Borders shares. If it cannot, the widget says so
   and suggests setting `control_edge`.

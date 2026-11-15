@@ -5,6 +5,7 @@ package network
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -175,16 +176,18 @@ func TestUnknownButtonIsIgnored(t *testing.T) {
 	}
 }
 
-func TestScrollAccumulatesTo120(t *testing.T) {
+// TestScrollAccumulatesToANotch: ei smooth scroll is in logical pixels, and
+// 15 px is one wheel detent (Wayland's convention), so 8 v120 units a pixel.
+func TestScrollAccumulatesToANotch(t *testing.T) {
 	c, peer := newController()
 	// Positive dy is down in ei; Windows wheel delta is positive away from the
 	// user (scroll up), so scrolling down must send a negative delta.
-	mustNil(t, c.Scroll(0, 50))
-	mustNil(t, c.Scroll(0, 50))
+	mustNil(t, c.Scroll(0, 7))
+	mustNil(t, c.Scroll(0, 7))
 	if len(peer.sent) != 0 {
-		t.Fatalf("sent %d packets before reaching 120, want 0", len(peer.sent))
+		t.Fatalf("sent %d packets before 15 px, want 0", len(peer.sent))
 	}
-	mustNil(t, c.Scroll(0, 30))
+	mustNil(t, c.Scroll(0, 2))
 	if len(peer.sent) != 1 {
 		t.Fatalf("sent %d packets, want 1", len(peer.sent))
 	}
@@ -192,15 +195,28 @@ func TestScrollAccumulatesTo120(t *testing.T) {
 	if p.Mouse.DwFlags != protocol.WM_MOUSEWHEEL || p.Mouse.WheelDelta != -120 {
 		t.Errorf("got flags 0x%X delta %d, want WM_MOUSEWHEEL/-120", p.Mouse.DwFlags, p.Mouse.WheelDelta)
 	}
-	if c.smoothY < 9.99 || c.smoothY > 10.01 {
-		t.Errorf("remainder = %v, want 10", c.smoothY)
+	if c.smoothY < 7.99 || c.smoothY > 8.01 {
+		t.Errorf("remainder = %v v120, want 8 (1 px)", c.smoothY)
+	}
+}
+
+// TestScroll15PixelsIsOneNotch: one detent's worth of touchpad scroll is one
+// WHEEL_DELTA on Windows, not an eighth of one.
+func TestScroll15PixelsIsOneNotch(t *testing.T) {
+	c, peer := newController()
+	mustNil(t, c.Scroll(0, -15))
+	if len(peer.sent) != 1 || peer.sent[0].Mouse.WheelDelta != 120 {
+		t.Fatalf("15 px up sent %d packets, want one +120", len(peer.sent))
+	}
+	if smoothV120PerPixel != 8 {
+		t.Errorf("smoothV120PerPixel = %v, want 8 (15 px per detent)", smoothV120PerPixel)
 	}
 }
 
 func TestScrollHorizontal(t *testing.T) {
 	c, peer := newController()
-	mustNil(t, c.Scroll(120, 0))
-	mustNil(t, c.Scroll(-120, 0))
+	mustNil(t, c.Scroll(15, 0))
+	mustNil(t, c.Scroll(-15, 0))
 	if len(peer.sent) != 2 {
 		t.Fatalf("sent %d, want 2", len(peer.sent))
 	}
@@ -208,6 +224,48 @@ func TestScrollHorizontal(t *testing.T) {
 		p := peer.sent[i]
 		if p.Mouse.DwFlags != protocol.WM_MOUSEHWHEEL || p.Mouse.WheelDelta != want {
 			t.Errorf("packet %d = flags 0x%X delta %d, want HWHEEL/%d", i, p.Mouse.DwFlags, p.Mouse.WheelDelta, want)
+		}
+	}
+}
+
+// TestImplausibleScrollIsDropped: a NaN, an infinity or an absurd value must
+// never reach the per-notch loop, which runs under the handler's lock.
+func TestImplausibleScrollIsDropped(t *testing.T) {
+	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), 1e12, -1e12} {
+		c, peer := newController()
+		mustNil(t, c.Scroll(0, 7))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			mustNil(t, c.Scroll(v, 0))
+			mustNil(t, c.Scroll(0, v))
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("Scroll(%v) is still looping", v)
+		}
+		if len(peer.sent) != 0 {
+			t.Errorf("Scroll(%v) sent %d packets, want the event dropped", v, len(peer.sent))
+		}
+		if c.smoothX != 0 || c.smoothY != 56 {
+			t.Errorf("Scroll(%v) changed the remainders to %v, %v", v, c.smoothX, c.smoothY)
+		}
+	}
+	for _, v := range []int32{math.MaxInt32, math.MinInt32} {
+		c, peer := newController()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			mustNil(t, c.ScrollDiscrete(v, v))
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("ScrollDiscrete(%v) is still looping", v)
+		}
+		if len(peer.sent) != 0 {
+			t.Errorf("ScrollDiscrete(%v) sent %d packets, want the event dropped", v, len(peer.sent))
 		}
 	}
 }

@@ -3,6 +3,7 @@ package network
 
 import (
 	"log/slog"
+	"math"
 	"sort"
 	"time"
 
@@ -17,8 +18,19 @@ const (
 	keyRepeatInterval = time.Second / 25
 )
 
-// wheelNotch is one Windows wheel detent (WHEEL_DELTA). It is also the unit of
-// the ei high-resolution scroll values, which count 120ths of a notch.
+// smoothV120PerPixel converts ei smooth scroll, in logical pixels, to v120
+// units. Wayland counts 15 px per wheel detent, and a detent is 120 units.
+const smoothV120PerPixel = 8
+
+// maxScrollNotches bounds one scroll event. A touchpad reports a few pixels
+// per event and a wheel one notch; anything past this (or NaN, or an
+// infinity) is not input, and turning it into one packet per notch would
+// spin inside the handler's lock. Such an event is dropped.
+const maxScrollNotches = 50
+
+// wheelNotch is one Windows wheel detent (WHEEL_DELTA). It is also one notch
+// of ei scroll_discrete, which counts 120ths of a notch. ei smooth scroll is
+// in pixels instead; see smoothV120PerPixel.
 const wheelNotch = 120
 
 // buttonMsg is the WM_* pair and X-button index for one evdev button.
@@ -64,9 +76,9 @@ type Controller struct {
 	heldKeys    map[uint16]struct{}
 	heldButtons map[uint32]struct{}
 
-	// smoothX/Y accumulate smooth scroll in pixel-like units; discX/Y
-	// accumulate ei high-resolution discrete scroll in 1/120 notches. Both are
-	// carried until they reach a full notch.
+	// smoothX/Y accumulate smooth scroll, converted from pixels to 1/120
+	// notches; discX/Y accumulate ei high-resolution discrete scroll, already
+	// in 1/120 notches. Both are carried until they reach a full notch.
 	smoothX, smoothY float64
 	discX, discY     int32
 
@@ -204,17 +216,29 @@ func wheelDelta(horizontal bool, positive bool) int32 {
 	return d
 }
 
-// Scroll accumulates smooth scroll and sends one wheel packet per accumulated
-// 120 units. The remainder is carried.
+// Scroll takes ei smooth scroll, in logical pixels, converts it to v120
+// units (smoothV120PerPixel), accumulates it per axis and sends one wheel
+// packet per full notch. The remainder is carried. An implausible event is
+// dropped (see maxScrollNotches).
+//
+// Whole notches are sent rather than the fractional v120 values Windows
+// would also accept: an application that predates high-resolution wheels
+// can treat every WM_MOUSEWHEEL as a full notch, and touchpad events are
+// small and frequent.
 func (c *Controller) Scroll(dx, dy float64) error {
+	vx, vy := dx*smoothV120PerPixel, dy*smoothV120PerPixel
+	if !plausibleScroll(vx) || !plausibleScroll(vy) {
+		slog.Debug("controller: dropping an implausible scroll event", "dx", dx, "dy", dy)
+		return nil
+	}
 	var first error
 	for _, ax := range []struct {
 		horizontal bool
 		acc        *float64
 		d          float64
 	}{
-		{true, &c.smoothX, dx},
-		{false, &c.smoothY, dy},
+		{true, &c.smoothX, vx},
+		{false, &c.smoothY, vy},
 	} {
 		*ax.acc += ax.d
 		for *ax.acc >= wheelNotch || *ax.acc <= -wheelNotch {
@@ -232,6 +256,12 @@ func (c *Controller) Scroll(dx, dy float64) error {
 	return first
 }
 
+// plausibleScroll reports whether v, in v120 units, is a scroll a real
+// device could have produced in one event.
+func plausibleScroll(v float64) bool {
+	return !math.IsNaN(v) && math.Abs(v) <= maxScrollNotches*wheelNotch
+}
+
 // ScrollDiscrete takes ei scroll_discrete values, which are 1/120 notches: a
 // notched wheel reports 120, but a high-resolution wheel reports small steps
 // (11 per event, about eleven events per notch, on the wheel this was measured
@@ -241,6 +271,10 @@ func (c *Controller) Scroll(dx, dy float64) error {
 // A change of direction drops that axis's remainder. Leftover downward scroll
 // should not make the first upward notch arrive early.
 func (c *Controller) ScrollDiscrete(dx, dy int32) error {
+	if !plausibleScroll(float64(dx)) || !plausibleScroll(float64(dy)) {
+		slog.Debug("controller: dropping an implausible discrete scroll event", "dx", dx, "dy", dy)
+		return nil
+	}
 	var first error
 	for _, ax := range []struct {
 		horizontal bool
