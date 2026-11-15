@@ -4,9 +4,17 @@ package network
 import (
 	"log/slog"
 	"sort"
+	"time"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/input"
 	"github.com/mamounalghaslan/plasma-mwb/internal/protocol"
+)
+
+// keyRepeatDelay and keyRepeatInterval are KDE's default key repeat: 600 ms
+// before the first repeat, then 25 per second.
+const (
+	keyRepeatDelay    = 600 * time.Millisecond
+	keyRepeatInterval = time.Second / 25
 )
 
 // wheelNotch is one Windows wheel detent (WHEEL_DELTA). It is also the unit of
@@ -30,8 +38,9 @@ var buttonMsgs = map[uint32]buttonMsg{
 }
 
 // Controller emits packets that drive the peer while this machine holds the
-// pointer. All methods run on one goroutine (the capture event loop), so it
-// carries no locking.
+// pointer. Every call is serialised by the caller (the daemon makes them
+// inside Handler.Do), so it carries no locking; the key-repeat timer re-enters
+// through Do for the same reason.
 //
 // It is the mirror image of Handler: Handler turns a controller's packets into
 // local input, Controller turns local input into the packets a controller
@@ -64,6 +73,24 @@ type Controller struct {
 	// active is set once anything has been sent for this session, so Leave
 	// sends HideMouse once and a repeated Leave sends nothing.
 	active bool
+
+	// Do runs the key-repeat timer's callback serialised with every other
+	// call on the Controller; the daemon passes Handler.Do. Nil turns key
+	// repeat off.
+	Do func(func())
+
+	// afterFunc schedules f after d and returns its stop function; nil
+	// means time.AfterFunc. Tests substitute a fake clock.
+	afterFunc func(d time.Duration, f func()) (stop func() bool)
+
+	// repeatCode is the key being auto-repeated, valid while repeating.
+	// repeatGen is bumped on every cancel, so a timer callback that was
+	// already waiting for Do when its repeat ended does nothing. repeatStop
+	// stops the pending timer.
+	repeating  bool
+	repeatCode uint16
+	repeatGen  uint64
+	repeatStop func() bool
 }
 
 // send builds the envelope and writes one packet.
@@ -97,6 +124,7 @@ func keyboard(vk int32, flags int32) *protocol.Packet {
 
 // reset forgets everything a session accumulated, without telling the peer.
 func (c *Controller) reset() {
+	c.stopRepeat()
 	c.heldKeys = nil
 	c.heldButtons = nil
 	c.smoothX, c.smoothY = 0, 0
@@ -256,26 +284,99 @@ func (c *Controller) Key(code uint16, pressed bool) error {
 	if extended {
 		flags |= protocol.LLKHF_EXTENDED
 	}
-	if pressed {
-		if c.heldKeys == nil {
-			c.heldKeys = make(map[uint16]struct{})
-		}
-		c.heldKeys[code] = struct{}{}
-	} else {
+	if !pressed {
 		delete(c.heldKeys, code)
-		flags |= protocol.LLKHF_UP
+		if c.repeating && c.repeatCode == code {
+			c.stopRepeat()
+		}
+		return c.emit(keyboard(vk, flags|protocol.LLKHF_UP))
 	}
-	return c.emit(keyboard(vk, flags))
+	if c.heldKeys == nil {
+		c.heldKeys = make(map[uint16]struct{})
+	}
+	c.heldKeys[code] = struct{}{}
+	// The new key takes over the repeat, as on a local keyboard.
+	c.stopRepeat()
+	if err := c.emit(keyboard(vk, flags)); err != nil {
+		return err
+	}
+	c.startRepeat(code, vk, flags)
+	return nil
 }
 
-// ReleaseHeld sends a key-up for every held key and a button-up for every held
-// button, at the current cursor position, then forgets them. It does not send
+// isModifierVK reports whether vk is a modifier or lock key, which never
+// auto-repeats: Shift, Ctrl, Alt and Win (either side or unsided), Caps Lock
+// and Num Lock.
+func isModifierVK(vk int32) bool {
+	switch vk {
+	case 0x10, 0x11, 0x12, // VK_SHIFT, VK_CONTROL, VK_MENU
+		0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, // VK_LSHIFT ... VK_RMENU
+		0x5B, 0x5C, // VK_LWIN, VK_RWIN
+		0x14, 0x90: // VK_CAPITAL, VK_NUMLOCK
+		return true
+	}
+	return false
+}
+
+// startRepeat auto-repeats the key just pressed. Windows does not repeat a
+// key-down injected with SendInput, and ei carries no repeats, so without
+// this a held key types once; MWB's own controller forwards every repeated
+// WM_KEYDOWN instead. The repeat re-sends the key-down after keyRepeatDelay
+// and then every keyRepeatInterval until stopRepeat.
+func (c *Controller) startRepeat(code uint16, vk, flags int32) {
+	if c.Do == nil || isModifierVK(vk) {
+		return
+	}
+	c.repeating = true
+	c.repeatCode = code
+	c.scheduleRepeat(c.repeatGen, keyRepeatDelay, vk, flags)
+}
+
+// scheduleRepeat arms the next repeat of generation gen. The callback runs
+// on the timer's goroutine and does its work inside Do, so it is serialised
+// with every other call; a cancel in between bumps the generation and the
+// callback does nothing.
+func (c *Controller) scheduleRepeat(gen uint64, d time.Duration, vk, flags int32) {
+	after := c.afterFunc
+	if after == nil {
+		after = func(d time.Duration, f func()) func() bool { return time.AfterFunc(d, f).Stop }
+	}
+	do := c.Do
+	c.repeatStop = after(d, func() {
+		do(func() {
+			if !c.repeating || c.repeatGen != gen {
+				return
+			}
+			if err := c.emit(keyboard(vk, flags)); err != nil {
+				slog.Debug("controller: key repeat send failed; stopping the repeat", "err", err)
+				c.stopRepeat()
+				return
+			}
+			c.scheduleRepeat(gen, keyRepeatInterval, vk, flags)
+		})
+	})
+}
+
+// stopRepeat cancels any key repeat. Safe to call when none is running.
+func (c *Controller) stopRepeat() {
+	c.repeatGen++
+	c.repeating = false
+	if c.repeatStop != nil {
+		c.repeatStop()
+		c.repeatStop = nil
+	}
+}
+
+// ReleaseHeld stops any key repeat, sends a key-up for every held key and a
+// button-up for every held button, at the current cursor position, then
+// forgets them. It does not send
 // HideMouse: use it when the peer is about to take control back and its own
 // cursor must stay visible.
 //
 // Every release is attempted even if one fails, the held sets are cleared
 // regardless, and the first error is returned.
 func (c *Controller) ReleaseHeld() error {
+	c.stopRepeat()
 	keys := make([]uint16, 0, len(c.heldKeys))
 	for k := range c.heldKeys {
 		keys = append(keys, k)

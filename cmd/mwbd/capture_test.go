@@ -1606,3 +1606,17 @@ func TestAppletHintsMatchDaemonMessages(t *testing.T) {
 		t.Errorf("shared-edge failure %q lacks the prefix the applet matches", shared)
 	}
 }
+
+// The Controller the runner builds re-enters through Handler.Do for key
+// repeat; without the seam a held key would type only once on Windows.
+func TestRunnerWiresKeyRepeatThroughDo(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	s := x.current()
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+	x.h.Do(func() {
+		if x.m.Ctrl == nil || x.m.Ctrl.Do == nil {
+			t.Error("the session's Controller has no Do seam; key repeat is off")
+		}
+	})
+}

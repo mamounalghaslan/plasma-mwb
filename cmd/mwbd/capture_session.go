@@ -281,7 +281,7 @@ func (r *captureRunner) arm(ctx context.Context, a *armedSession, p capturePeer,
 	a.edge, a.zone = edge, zone
 	// Peer is set before Enable: the Controller dereferences it on the
 	// first activation.
-	a.ctrl = &network.Controller{Peer: p.conn, Des: p.remoteID, Mapper: zoneMapper(zone)}
+	a.ctrl = &network.Controller{Peer: p.conn, Des: p.remoteID, Mapper: zoneMapper(zone), Do: r.h.Do}
 	r.install(a)
 	if err := r.enableIfLocal(a); err != nil {
 		return errors.New(captureFailure("enable the barrier", err))

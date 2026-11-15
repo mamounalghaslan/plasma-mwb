@@ -6,6 +6,7 @@ package network
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/display"
 	"github.com/mamounalghaslan/plasma-mwb/internal/input"
@@ -497,5 +498,185 @@ func TestPacketsAre32Bytes(t *testing.T) {
 		if !seen[ty] {
 			t.Errorf("no %v packet emitted", ty)
 		}
+	}
+}
+
+// fakeRepeatTimer is one timer the Controller scheduled.
+type fakeRepeatTimer struct {
+	d       time.Duration
+	f       func()
+	stopped bool
+	fired   bool
+}
+
+// fakeRepeatClock stands in for time.AfterFunc so key-repeat tests need no
+// sleeps. Firing a timer runs its callback on the test's goroutine.
+type fakeRepeatClock struct{ timers []*fakeRepeatTimer }
+
+func (c *fakeRepeatClock) after(d time.Duration, f func()) func() bool {
+	t := &fakeRepeatTimer{d: d, f: f}
+	c.timers = append(c.timers, t)
+	return func() bool {
+		live := !t.stopped && !t.fired
+		t.stopped = true
+		return live
+	}
+}
+
+// live returns the timers neither stopped nor fired.
+func (c *fakeRepeatClock) live() []*fakeRepeatTimer {
+	var out []*fakeRepeatTimer
+	for _, t := range c.timers {
+		if !t.stopped && !t.fired {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// fireLive fires the one live timer, failing unless it waits want.
+func (c *fakeRepeatClock) fireLive(t *testing.T, want time.Duration) {
+	t.Helper()
+	l := c.live()
+	if len(l) != 1 {
+		t.Fatalf("%d live repeat timers, want 1", len(l))
+	}
+	if l[0].d != want {
+		t.Fatalf("repeat timer waits %v, want %v", l[0].d, want)
+	}
+	l[0].fired = true
+	l[0].f()
+}
+
+// repeatController is newController with key repeat wired to a fake clock.
+// Do counts how often the timer went through the serialising seam.
+func repeatController() (*Controller, *ctlPeer, *fakeRepeatClock, *int) {
+	c, peer := newController()
+	clk := &fakeRepeatClock{}
+	dos := 0
+	c.Do = func(f func()) { dos++; f() }
+	c.afterFunc = clk.after
+	return c, peer, clk, &dos
+}
+
+// keyDowns returns the vk of every key-down packet sent.
+func keyDowns(sent []*protocol.Packet) []int32 {
+	var out []int32
+	for _, p := range sent {
+		if p.Type == protocol.Keyboard && p.Keyboard.DwFlags&protocol.LLKHF_UP == 0 {
+			out = append(out, p.Keyboard.WVk)
+		}
+	}
+	return out
+}
+
+func TestHeldKeyRepeatsAfterDelayThenAtRate(t *testing.T) {
+	c, peer, clk, dos := repeatController()
+	mustNil(t, c.Enter(input.EdgeRight, 0, 30000))
+	mustNil(t, c.Key(input.KEY_BACKSPACE, true))
+	peer.sent = nil
+
+	clk.fireLive(t, keyRepeatDelay)
+	clk.fireLive(t, keyRepeatInterval)
+	clk.fireLive(t, keyRepeatInterval)
+
+	if got := keyDowns(peer.sent); len(got) != 3 || got[0] != 0x08 || got[2] != 0x08 {
+		t.Fatalf("repeated key-downs = %v, want three of VK_BACK", got)
+	}
+	if *dos != 3 {
+		t.Errorf("repeat ran through Do %d times, want 3", *dos)
+	}
+	if len(clk.live()) != 1 {
+		t.Errorf("%d live timers after three repeats, want the next one", len(clk.live()))
+	}
+	if keyRepeatInterval != 40*time.Millisecond || keyRepeatDelay != 600*time.Millisecond {
+		t.Errorf("repeat = %v delay, %v interval; want KDE's 600 ms and 25 Hz", keyRepeatDelay, keyRepeatInterval)
+	}
+}
+
+func TestKeyUpCancelsRepeat(t *testing.T) {
+	c, peer, clk, _ := repeatController()
+	mustNil(t, c.Enter(input.EdgeRight, 0, 30000))
+	mustNil(t, c.Key(input.KEY_A, true))
+	pending := clk.live()
+	mustNil(t, c.Key(input.KEY_A, false))
+	if len(clk.live()) != 0 {
+		t.Fatalf("%d live repeat timers after the key-up", len(clk.live()))
+	}
+	// A callback already on its way when the key went up sends nothing.
+	peer.sent = nil
+	pending[0].f()
+	if len(peer.sent) != 0 {
+		t.Errorf("a stale repeat sent %d packets", len(peer.sent))
+	}
+}
+
+func TestOtherKeyUpKeepsRepeat(t *testing.T) {
+	c, _, clk, _ := repeatController()
+	mustNil(t, c.Enter(input.EdgeRight, 0, 30000))
+	mustNil(t, c.Key(input.KEY_B, true))
+	mustNil(t, c.Key(input.KEY_A, true)) // A takes over
+	mustNil(t, c.Key(input.KEY_B, false))
+	if len(clk.live()) != 1 {
+		t.Fatalf("%d live repeat timers, want A's", len(clk.live()))
+	}
+}
+
+func TestNewKeyTakesOverRepeat(t *testing.T) {
+	c, peer, clk, _ := repeatController()
+	mustNil(t, c.Enter(input.EdgeRight, 0, 30000))
+	mustNil(t, c.Key(input.KEY_A, true))
+	mustNil(t, c.Key(input.KEY_B, true))
+	peer.sent = nil
+	clk.fireLive(t, keyRepeatDelay)
+	if got := keyDowns(peer.sent); len(got) != 1 || got[0] != 0x42 {
+		t.Errorf("repeated = %v, want B (0x42) only", got)
+	}
+}
+
+func TestLeaveAndReleaseHeldCancelRepeat(t *testing.T) {
+	for name, end := range map[string]func(*Controller) error{
+		"leave":        (*Controller).Leave,
+		"release held": (*Controller).ReleaseHeld,
+	} {
+		c, peer, clk, _ := repeatController()
+		mustNil(t, c.Enter(input.EdgeRight, 0, 30000))
+		mustNil(t, c.Key(input.KEY_A, true))
+		pending := clk.live()
+		mustNil(t, end(c))
+		if len(clk.live()) != 0 {
+			t.Errorf("%s: %d live repeat timers", name, len(clk.live()))
+		}
+		peer.sent = nil
+		pending[0].f()
+		if len(peer.sent) != 0 {
+			t.Errorf("%s: a stale repeat sent %d packets", name, len(peer.sent))
+		}
+	}
+}
+
+func TestModifiersNeverRepeat(t *testing.T) {
+	for _, code := range []uint16{
+		input.KEY_LEFTSHIFT, input.KEY_RIGHTSHIFT, input.KEY_LEFTCTRL, input.KEY_RIGHTCTRL,
+		input.KEY_LEFTALT, input.KEY_RIGHTALT, input.KEY_LEFTMETA, input.KEY_RIGHTMETA,
+		input.KEY_CAPSLOCK, input.KEY_NUMLOCK,
+	} {
+		c, _, clk, _ := repeatController()
+		mustNil(t, c.Enter(input.EdgeRight, 0, 30000))
+		mustNil(t, c.Key(input.KEY_A, true))
+		mustNil(t, c.Key(code, true))
+		if len(clk.live()) != 0 {
+			t.Errorf("key %d: %d live repeat timers, want none", code, len(clk.live()))
+		}
+	}
+}
+
+func TestNoRepeatWithoutDo(t *testing.T) {
+	c, peer := newController()
+	clk := &fakeRepeatClock{}
+	c.afterFunc = clk.after
+	mustNil(t, c.Key(input.KEY_A, true))
+	if len(clk.timers) != 0 || len(peer.sent) != 1 {
+		t.Errorf("scheduled %d timers without a Do seam", len(clk.timers))
 	}
 }

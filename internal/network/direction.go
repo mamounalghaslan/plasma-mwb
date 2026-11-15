@@ -125,6 +125,12 @@ func (m *Machine) setDir(d Direction) {
 		return
 	}
 	slog.Debug("input direction changed", "from", m.dir, "to", d)
+	if m.dir == DirHereRemote && m.Ctrl != nil {
+		// Every exit from driving the peer already leaves or releases the
+		// held input, which stops the repeat; this keeps it so whatever
+		// path a future change adds.
+		m.Ctrl.stopRepeat()
+	}
 	m.dir = d
 	if m.OnChange != nil {
 		m.OnChange(d)

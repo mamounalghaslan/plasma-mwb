@@ -1380,3 +1380,31 @@ func TestStalledPeerReleasesThePointer(t *testing.T) {
 		}
 	})
 }
+
+// TestLeavingHereRemoteCancelsKeyRepeat: whatever ends our control of the
+// peer, the key we were holding stops repeating there.
+func TestLeavingHereRemoteCancelsKeyRepeat(t *testing.T) {
+	for name, exit := range map[string]func(*dirHarness){
+		"takeover":    func(h *dirHarness) { h.m.OnPeerInput() },
+		"peer lost":   func(h *dirHarness) { h.m.OnPeerLost() },
+		"deactivated": func(h *dirHarness) { h.m.OnDeactivated(1) },
+		"disabled":    func(h *dirHarness) { h.m.OnDisabled() },
+	} {
+		h := newDirHarness(originZone, input.EdgeRight)
+		clk := &fakeRepeatClock{}
+		h.m.Ctrl.Do = func(f func()) { f() }
+		h.m.Ctrl.afterFunc = clk.after
+		h.m.OnActivated(1, 1925, 300)
+		h.feed(t, ei.Event{Kind: ei.Key, Key: uint32(input.KEY_A), Pressed: true})
+		if len(clk.live()) != 1 {
+			t.Fatalf("%s: holding A scheduled %d repeats", name, len(clk.live()))
+		}
+		exit(h)
+		if h.m.Dir() == DirHereRemote {
+			t.Fatalf("%s: still here-remote", name)
+		}
+		if len(clk.live()) != 0 {
+			t.Errorf("%s: %d live repeat timers after leaving here-remote", name, len(clk.live()))
+		}
+	}
+}

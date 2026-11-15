@@ -101,6 +101,10 @@ or newer on Wayland.
   back every time the daemon starts.
 - **Escape hatch.** Press Meta+Shift+Escape to take the pointer back at any
   time.
+- **Key repeat.** A key held down repeats on Windows after 600 ms, 25 times a
+  second (Plasma's default timing; the daemon generates the repeats, as
+  Windows does not repeat injected keys). Shift, Ctrl, Alt, Meta, Caps Lock and
+  Num Lock do not repeat.
 - **Which edge.** The daemon works out which edge faces Windows from the
   machine layout Mouse Without Borders shares. If it cannot, the widget says so
   and suggests setting `control_edge`.
