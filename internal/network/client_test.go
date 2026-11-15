@@ -138,3 +138,81 @@ func TestConnectionHandshake(t *testing.T) {
 		t.Fatal("timeout waiting for server")
 	}
 }
+
+// withSendTimeout shortens the per-packet write deadline for one test. Tests
+// in this package do not call t.Parallel, so mutating the var is safe.
+func withSendTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := sendTimeout
+	sendTimeout = d
+	t.Cleanup(func() { sendTimeout = old })
+}
+
+// pipeConn returns a Conn over one end of a net.Pipe and the peer's end. A
+// net.Pipe has no buffer: a write blocks until the other side reads, which is
+// what a peer that stopped reading looks like once the kernel buffer is full.
+func pipeConn(t *testing.T) (*Conn, net.Conn) {
+	t.Helper()
+	ours, theirs := net.Pipe()
+	t.Cleanup(func() { _ = ours.Close(); _ = theirs.Close() })
+	key := protocol.DeriveKey("TestSecurityKey!!")
+	enc, err := protocol.NewEncryptWriter(ours, key, protocol.FixedIV())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := protocol.NewDecryptReader(ours, key, protocol.FixedIV())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Conn{
+		raw: ours, enc: enc, dec: dec,
+		magic:     protocol.Get24BitHash("TestSecurityKey!!"),
+		MachineID: 4242, LocalName: "linux", RemoteID: 42,
+	}, theirs
+}
+
+// TestSendPacketTimesOutAndClosesOnAStalledPeer: a peer that stops reading
+// must not hold a send (and the handler lock around it) until TCP gives up.
+// The send fails within the deadline and closes the socket, so the receive
+// loop sees the fault and the reconnect logic takes over.
+func TestSendPacketTimesOutAndClosesOnAStalledPeer(t *testing.T) {
+	withSendTimeout(t, 50*time.Millisecond)
+	c, theirs := pipeConn(t)
+
+	done := make(chan error, 1)
+	go func() { done <- c.SendPacket(&protocol.Packet{Type: protocol.Mouse}) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("SendPacket to a peer that never reads succeeded")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SendPacket is still blocked long after the deadline")
+	}
+
+	// Closed: the peer's end sees EOF, and our reader fails at once.
+	_ = theirs.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := theirs.Read(make([]byte, 1)); err != io.EOF {
+		t.Errorf("peer read after the failed send = %v, want EOF (connection closed)", err)
+	}
+	if _, err := c.RecvPacket(); err == nil {
+		t.Error("RecvPacket succeeded on a connection that should be closed")
+	}
+}
+
+// TestSendPacketKeepsAWorkingConnectionOpen: the deadline is per packet; a
+// peer that reads keeps the connection.
+func TestSendPacketKeepsAWorkingConnectionOpen(t *testing.T) {
+	withSendTimeout(t, 50*time.Millisecond)
+	c, theirs := pipeConn(t)
+	go func() { _, _ = io.Copy(io.Discard, theirs) }()
+	for i := 0; i < 3; i++ {
+		if err := c.SendPacket(&protocol.Packet{Type: protocol.Mouse}); err != nil {
+			t.Fatalf("send %d: %v", i, err)
+		}
+		time.Sleep(60 * time.Millisecond) // past one deadline: each send sets its own
+	}
+	if err := c.SendPacket(&protocol.Packet{Type: protocol.Mouse}); err != nil {
+		t.Fatalf("send after idle: %v", err)
+	}
+}

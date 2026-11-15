@@ -7,12 +7,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/capture"
 	"github.com/mamounalghaslan/plasma-mwb/internal/capture/ei"
@@ -1318,6 +1320,63 @@ func TestHandlerHideMouseOutsideRemoteHereIgnored(t *testing.T) {
 		dh.wantOps(t)
 		if len(*dirs) != 0 {
 			t.Errorf("OnDirection calls = %v", *dirs)
+		}
+	})
+}
+
+// TestStalledPeerReleasesThePointer: the peer vanishes while we drive it.
+// Motion fills the socket and the send blocks inside the handler's lock;
+// the write deadline must break it, close the connection, and let the
+// receive loop's peer-lost path give the pointer back.
+func TestStalledPeerReleasesThePointer(t *testing.T) {
+	withSendTimeout(t, 50*time.Millisecond)
+	conn, theirs := pipeConn(t)
+
+	hd := &Handler{Mouse: &MockInputDevice{}, Keyboard: &MockInputDevice{}}
+	fc := &fakeCapture{}
+	m := &Machine{
+		Ctrl:    &Controller{Peer: conn, Des: ctlPeerID, Mapper: zoneMapper(originZone)},
+		Capture: fc,
+		Edge:    input.EdgeRight,
+		Zone:    originZone,
+	}
+	hd.SetMachine(m)
+
+	// The peer reads our entry move, then stops reading for good.
+	entered := make(chan struct{})
+	go func() {
+		_, _ = io.ReadFull(theirs, make([]byte, protocol.PacketSize))
+		close(entered)
+	}()
+	loop := make(chan error, 1)
+	go func() { loop <- ReceiveLoop(conn, hd) }()
+
+	hd.Do(func() { m.OnActivated(1, 1925, 300) })
+	<-entered
+	hd.Do(func() {
+		if m.Dir() != DirHereRemote {
+			t.Errorf("Dir() = %v after the entry, want here-remote", m.Dir())
+		}
+	})
+
+	sent := make(chan struct{})
+	go func() {
+		hd.Do(func() { _ = m.OnCaptureEvent(motion(5, 0)) }) // wedges, then times out
+		close(sent)
+	}()
+	select {
+	case <-loop:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the receive loop never ended after the send wedged")
+	}
+	<-sent
+
+	hd.Do(func() {
+		if m.Dir() != DirLocal {
+			t.Errorf("Dir() = %v, want local after the peer was lost", m.Dir())
+		}
+		if r := fc.releases(); len(r) != 1 || r[0].id != 1 {
+			t.Errorf("releases = %+v, want the capture released once", r)
 		}
 	})
 }

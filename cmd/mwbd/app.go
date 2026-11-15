@@ -130,9 +130,9 @@ const byeByeWait = 500 * time.Millisecond
 // sayByeBye sends MWB's ByeBye (broadcast) on c if it can carry packets.
 //
 // It must never stand between shutdown and the close. A writer wedged in a
-// send (the peer stopped reading, and there is no write deadline) holds the
-// connection's send lock, so the ByeBye would queue behind it forever, and
-// only closing the socket frees that writer. So the ByeBye is sent from its
+// send (the peer stopped reading) holds the connection's send lock until its
+// write deadline, longer than byeByeWait, so the ByeBye would queue behind
+// it, and closing the socket frees that writer at once. So the ByeBye is sent from its
 // own goroutine and given byeByeWait; the caller closes either way, which
 // also ends a ByeBye still stuck.
 func (a *app) sayByeBye(c io.Closer) {
