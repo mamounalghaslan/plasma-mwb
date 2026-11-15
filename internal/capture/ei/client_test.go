@@ -1,10 +1,13 @@
 package ei
 
 import (
+	"context"
 	"errors"
 	"io"
 	"reflect"
+	"runtime"
 	"sort"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -477,4 +480,118 @@ func TestSupportedListIsStable(t *testing.T) {
 	if !reflect.DeepEqual(names, want) {
 		t.Errorf("supported = %v", names)
 	}
+}
+
+func TestDialContextAbortsStuckHandshake(t *testing.T) {
+	cases := map[string]struct {
+		ctx  func() (context.Context, context.CancelFunc)
+		want error
+	}{
+		"timeout": {
+			func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 100*time.Millisecond)
+			},
+			context.DeadlineExceeded,
+		},
+		"cancel": {
+			func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				time.AfterFunc(100*time.Millisecond, cancel)
+				return ctx, cancel
+			},
+			context.Canceled,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv, fd := newFakeServer(t)
+			eof := make(chan error, 1)
+			go func() {
+				// Speak the first half of the handshake, then go silent
+				// (as a server waiting on user interaction would).
+				srv.send(0, evHandshakeVersion, uint32(1))
+				srv.tr.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				for {
+					if _, _, err := srv.tr.readMessage(); err != nil {
+						eof <- err
+						return
+					}
+				}
+			}()
+
+			ctx, cancel := tc.ctx()
+			defer cancel()
+			start := time.Now()
+			c, err := DialContext(ctx, fd, "x")
+			if err == nil {
+				c.Close()
+				t.Fatal("DialContext succeeded against a silent server")
+			}
+			if !errors.Is(err, tc.want) {
+				t.Errorf("err = %v, want one wrapping %v", err, tc.want)
+			}
+			if d := time.Since(start); d > 3*time.Second {
+				t.Errorf("DialContext took %v to abort", d)
+			}
+			if err := <-eof; !errors.Is(err, io.EOF) {
+				t.Errorf("server read ended with %v, want EOF (client fd not closed)", err)
+			}
+			if watcherRunning() {
+				t.Error("ctx watcher goroutine still running after DialContext returned")
+			}
+		})
+	}
+}
+
+func TestDialContextAlreadyCancelled(t *testing.T) {
+	srv, fd := newFakeServer(t)
+	_ = srv
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if c, err := DialContext(ctx, fd, "x"); !errors.Is(err, context.Canceled) {
+		if c != nil {
+			c.Close()
+		}
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}
+
+func TestDialContextSuccessLeavesNoWatcher(t *testing.T) {
+	srv, fd := newFakeServer(t)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.send(0, evHandshakeVersion, uint32(1))
+		if _, err := srv.readHandshakeRequests(); err != nil {
+			t.Errorf("server: %v", err)
+			return
+		}
+		srv.send(0, evInterfaceVersion, "ei_connection", uint32(1))
+		srv.send(0, evConnection, uint32(1), objectID(serverIDBase+1), uint32(1))
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	c, err := DialContext(ctx, fd, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	<-done
+	if watcherRunning() {
+		t.Error("ctx watcher goroutine still running after a successful DialContext")
+	}
+
+	// Cancelling afterwards must not tear down the established connection.
+	cancel()
+	time.Sleep(20 * time.Millisecond)
+	if err := c.send(c.connection, 0, objectID(c.newID()), uint32(1)); err != nil {
+		t.Errorf("send after cancel: %v", err)
+	}
+}
+
+// watcherRunning reports whether DialContext's ctx-watcher goroutine exists.
+func watcherRunning() bool {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+	return strings.Contains(string(buf), "ei.DialContext.func")
 }

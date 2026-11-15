@@ -1,6 +1,7 @@
 package ei
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -58,13 +59,24 @@ func newClient(conn *net.UnixConn) *Client {
 	}
 }
 
-// Dial takes ownership of fd (a connected unix stream socket from the
+// Dial is DialContext with a background context: it waits as long as the
+// server takes. Prefer DialContext where the server may be slow or stuck.
+func Dial(fd int, clientName string) (*Client, error) {
+	return DialContext(context.Background(), fd, clientName)
+}
+
+// DialContext takes ownership of fd (a connected unix stream socket from the
 // portal's ConnectToEIS) and completes the handshake as a receiver. On any
 // failure the descriptor is closed.
 //
+// The handshake can block indefinitely (the server may gate the final
+// connection event on user interaction), so it is aborted when ctx is done:
+// the socket is closed to wake the blocked read and the returned error wraps
+// ctx.Err(). No goroutine outlives the call, on success or failure.
+//
 // Events the server sent right behind the final handshake message stay
 // buffered for recv.
-func Dial(fd int, clientName string) (*Client, error) {
+func DialContext(ctx context.Context, fd int, clientName string) (*Client, error) {
 	f := os.NewFile(uintptr(fd), "ei-socket")
 	if f == nil {
 		return nil, fmt.Errorf("ei: invalid file descriptor %d", fd)
@@ -82,7 +94,36 @@ func Dial(fd int, clientName string) (*Client, error) {
 		return nil, fmt.Errorf("ei: descriptor is a %T, want a unix stream socket", conn)
 	}
 	c := newClient(uc)
-	if err := c.handshake(clientName); err != nil {
+	if err := ctx.Err(); err != nil {
+		c.Close()
+		return nil, fmt.Errorf("ei: dial: %w", err)
+	}
+
+	// Watch ctx for the duration of the handshake. aborted is written by the
+	// watcher before it closes the socket and read only after <-watcherDone,
+	// so it needs no lock.
+	var aborted bool
+	stop, watcherDone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-ctx.Done():
+			aborted = true
+			c.Close()
+		case <-stop:
+		}
+	}()
+	err = c.handshake(clientName)
+	close(stop)
+	<-watcherDone
+
+	if aborted {
+		// Even if the handshake finished just as ctx fired, the socket is
+		// already closed, so the Client would be unusable.
+		c.Close()
+		return nil, fmt.Errorf("ei: handshake aborted: %w", ctx.Err())
+	}
+	if err != nil {
 		c.Close()
 		return nil, err
 	}
