@@ -215,6 +215,14 @@ func (r *captureRunner) open(ctx context.Context, rebuilding bool) (*armedSessio
 		return nil, err
 	}
 	if ctx.Err() != nil {
+		// Stopped while the dialog was up. The session goes unused, but an
+		// approval given meanwhile is kept, or the dialog comes back on the
+		// next start.
+		if got := sess.RestoreToken(); got != "" && got != old {
+			if err := r.saveToken(got); err != nil {
+				slog.Warn("could not save the capture restore token", "err", err)
+			}
+		}
 		_ = sess.Close()
 		return nil, ctx.Err()
 	}

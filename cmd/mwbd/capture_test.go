@@ -1688,3 +1688,34 @@ func TestNoTokenNoteMatchesThePortalVersion(t *testing.T) {
 		}
 	}
 }
+
+// The user approved the dialog (and ticked remember) just as the daemon was
+// shutting down: the session is closed unused, but the approval must not be
+// thrown away, or the dialog comes back on the next start.
+func TestTokenApprovedDuringShutdownIsSaved(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := newFakeSession(hdLeft)
+	s.token = "approved-at-shutdown"
+	var saved []string
+	r := &captureRunner{
+		store:     state.NewStore(),
+		settings:  func() captureSettings { return captureSettings{token: "old"} },
+		saveToken: func(tok string) error { saved = append(saved, tok); return nil },
+	}
+	r.deps.open = func(context.Context, string) (capture.Session, error) {
+		cancel() // shutdown lands while the dialog is up
+		return s, nil
+	}
+
+	a, err := r.open(ctx, false)
+	if err == nil || a != nil {
+		t.Fatalf("open = %v, %v; want the cancelled context's error", a, err)
+	}
+	if len(saved) != 1 || saved[0] != "approved-at-shutdown" {
+		t.Errorf("saved tokens = %q, want the new one", saved)
+	}
+	if !has(s.log(), "Close") {
+		t.Error("the unused session was not closed")
+	}
+}
