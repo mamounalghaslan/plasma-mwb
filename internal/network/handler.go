@@ -25,9 +25,20 @@ type KeyboardDevice interface {
 }
 
 // Handler processes incoming MWB packets and injects input events.
+//
+// Serialisation: HandlePacket, the deferred peer-lost reset and every Do
+// callback run under one mutex, seq. ReceiveLoop is blocked on the socket
+// most of the time, so a queue drained between packets would need its own
+// wake-up through that read; a mutex gives the same guarantee — the direction
+// Machine and the matrix are only ever touched by one caller at a time — with
+// no extra goroutine and no allocation per captured event. Fields documented
+// as "ReceiveLoop's goroutine only" may therefore also be touched inside Do.
 type Handler struct {
 	Mouse    MouseDevice
 	Keyboard KeyboardDevice
+
+	// seq serialises HandlePacket, peerLost and Do; see the type comment.
+	seq sync.Mutex
 
 	// mu guards mapper. The display watcher rewrites it from its own goroutine
 	// whenever a monitor is plugged in or removed, while ReceiveLoop reads it
@@ -74,10 +85,18 @@ type Handler struct {
 
 	// OnDirection is called on every direction transition of Machine,
 	// whatever caused it: peer packets, captured input or portal signals.
-	// Optional; a nil sink just means nobody is listening. Called from
-	// ReceiveLoop's goroutine. It replaces the old boolean focus callback:
+	// Optional; a nil sink just means nobody is listening. Called under the
+	// handler's lock, from ReceiveLoop or from a Do callback, so it must not
+	// call back into the handler. It replaces the old boolean focus callback:
 	// DirRemoteHere is what "focus" used to mean.
 	OnDirection func(Direction)
+
+	// OnMatrix is called, under the handler's lock, each time a complete
+	// machine layout has been received. Optional. It must not block or call
+	// back into the handler; the daemon uses it to wake its capture runner,
+	// which picks the capture edge from the layout. Set it before ReceiveLoop
+	// starts.
+	OnMatrix func()
 
 	// now is the clock behind the hand-back throttle; nil means time.Now.
 	// Tests substitute a fake so they need not sleep.
@@ -157,8 +176,31 @@ func (h *Handler) move(x, y int32) error {
 	return h.Mouse.MoveTo(mx, my)
 }
 
+// Do runs fn serialised with HandlePacket: nothing else touches the direction
+// Machine or the matrix while it runs. The daemon's capture goroutine routes
+// every Machine call through it. fn must not call HandlePacket or Do.
+func (h *Handler) Do(fn func()) {
+	h.seq.Lock()
+	defer h.seq.Unlock()
+	fn()
+}
+
+// EdgeTowards returns the local edge that leads to the machine named peer in
+// the peer-broadcast layout, as seen by the machine named self, or EdgeNone
+// when the layout is missing, untrusted, or does not put peer next to self.
+// Call it inside Do.
+func (h *Handler) EdgeTowards(self, peer string) input.Edge {
+	return h.matrix.edgeTowards(self, peer)
+}
+
 // HandlePacket dispatches a packet to the appropriate handler.
 func (h *Handler) HandlePacket(pkt *protocol.Packet) {
+	h.seq.Lock()
+	defer h.seq.Unlock()
+	h.handlePacket(pkt)
+}
+
+func (h *Handler) handlePacket(pkt *protocol.Packet) {
 	switch pkt.Type {
 	case protocol.Mouse:
 		h.handleMouse(pkt)
@@ -226,7 +268,11 @@ func (h *Handler) HasFocus() bool { return h.machine().HasFocus() }
 // peerLost resets the direction when the connection ends. A link that drops
 // while either machine drives the other must not leave the indicator stuck,
 // the barrier armed with no peer, or the pointer captured.
-func (h *Handler) peerLost() { h.machine().OnPeerLost() }
+func (h *Handler) peerLost() {
+	h.seq.Lock()
+	defer h.seq.Unlock()
+	h.machine().OnPeerLost()
+}
 
 func (h *Handler) clock() time.Time {
 	if h.now != nil {
@@ -398,6 +444,9 @@ func (h *Handler) handleMatrix(pkt *protocol.Packet) {
 		"machines", h.matrix.names, "wraps", h.matrix.circle, "oneRow", h.matrix.oneRow,
 		"self", h.LocalName,
 		"left", h.matrix.leftOf(h.LocalName), "right", h.matrix.rightOf(h.LocalName))
+	if h.OnMatrix != nil {
+		h.OnMatrix()
+	}
 }
 
 // switchesAt reports whether running into edge should hand control to another

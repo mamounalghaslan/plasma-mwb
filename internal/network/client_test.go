@@ -95,7 +95,7 @@ func TestConnectionHandshake(t *testing.T) {
 		// Server: send HandshakeAck with inverted machine fields
 		ack := &protocol.Packet{
 			Type: protocol.HandshakeAck,
-			Src:  0,
+			Src:  0x1234, // MWB's TcpSend stamps its own machine id here
 			Des:  pkt.Src,
 		}
 		ack.Handshake.Machine1 = ^pkt.Handshake.Machine1
@@ -124,6 +124,9 @@ func TestConnectionHandshake(t *testing.T) {
 
 	if conn.RemoteName != "WINHOST" {
 		t.Errorf("remote name = %q, want %q", conn.RemoteName, "WINHOST")
+	}
+	if conn.RemoteMachineID() != 0x1234 {
+		t.Errorf("remote machine id = %#x, want 0x1234 (the ack's Src)", conn.RemoteMachineID())
 	}
 
 	select {

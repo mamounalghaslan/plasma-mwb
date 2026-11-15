@@ -60,10 +60,11 @@ const maxPending = 256
 // every transition between the three states. Its inputs are packets from the
 // peer (via the Handler), captured ei events, and portal signals.
 //
-// Single-goroutine contract: every method must be called from the goroutine
-// that runs Handler.HandlePacket. The handler already serialises packet
-// handling there, and the daemon funnels capture events and portal signals
-// onto it, so Machine carries no locking.
+// Serialisation contract: every method, and every write to the exported
+// fields once the Machine is installed, must be serialised with
+// Handler.HandlePacket. Packet handling holds the handler's lock, and the
+// daemon makes its capture-event and portal-signal calls inside Handler.Do,
+// so Machine carries no locking of its own.
 type Machine struct {
 	Ctrl     *Controller
 	Capture  CaptureControl // nil when reverse control is off

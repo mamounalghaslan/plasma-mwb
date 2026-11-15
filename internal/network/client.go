@@ -23,6 +23,10 @@ type Conn struct {
 	MachineID  uint32
 	LocalName  string
 	RemoteName string
+	// RemoteID is the peer's machine id, taken from the Src of its verified
+	// HandshakeAck (MWB's TcpSend stamps its own id there). Packets that
+	// drive the peer are addressed to it. 0 if the peer did not say.
+	RemoteID uint32
 
 	// sendMu serialises writes to enc. Since the heartbeat runs on its own
 	// goroutine it can send at the same moment ReceiveLoop answers a Hi or a
@@ -175,7 +179,10 @@ func (c *Conn) doHandshake(machineName string) error {
 				pkt.Handshake.Machine3 == expect3 &&
 				pkt.Handshake.Machine4 == expect4 {
 				c.RemoteName = pkt.MachineName()
-				slog.Info("handshake complete", "remote", c.RemoteName)
+				if pkt.Src != protocol.IDAll {
+					c.RemoteID = pkt.Src
+				}
+				slog.Info("handshake complete", "remote", c.RemoteName, "remote_id", c.RemoteID)
 				return nil
 			}
 			return fmt.Errorf("handshake verification failed")
@@ -202,6 +209,10 @@ func (c *Conn) SendPacket(p *protocol.Packet) error {
 // needs it to stamp the Src of packets it originates, such as the switch-back
 // request.
 func (c *Conn) LocalMachineID() uint32 { return c.MachineID }
+
+// RemoteMachineID returns the peer's machine id learned in the handshake, or
+// 0 if it was not announced.
+func (c *Conn) RemoteMachineID() uint32 { return c.RemoteID }
 
 // RecvPacket reads, validates, and unmarshals a packet.
 func (c *Conn) RecvPacket() (*protocol.Packet, error) {

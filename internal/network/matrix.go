@@ -4,6 +4,8 @@ package network
 import (
 	"strings"
 
+	"github.com/mamounalghaslan/plasma-mwb/internal/input"
+
 	"github.com/mamounalghaslan/plasma-mwb/internal/protocol"
 )
 
@@ -98,6 +100,46 @@ func (m *machineMatrix) leftOf(name string) string {
 		}
 	}
 	return ""
+}
+
+// edgeTowards reports which of self's edges leads to peer, or EdgeNone.
+//
+// A neighbour reached without wrapping wins over one reached by wrapping: two
+// machines in a wrapping row are each other's neighbour on both sides, and
+// only the direct side is the one the user placed them on. Like switchesAt,
+// it answers only for a usable layout that names self.
+func (m *machineMatrix) edgeTowards(self, peer string) input.Edge {
+	if !m.usable() || peer == "" {
+		return input.EdgeNone
+	}
+	i := m.slotOf(self)
+	if i < 0 {
+		return input.EdgeNone
+	}
+	is := func(j int) bool { return strings.EqualFold(m.names[j], strings.TrimSpace(peer)) }
+	next := func(from, step int) int { // first occupied slot from 'from' on, or -1
+		for j := from; j >= 0 && j < maxMachines; j += step {
+			if m.names[j] != "" {
+				return j
+			}
+		}
+		return -1
+	}
+	if j := next(i+1, 1); j >= 0 && is(j) {
+		return input.EdgeRight
+	}
+	if j := next(i-1, -1); j >= 0 && is(j) {
+		return input.EdgeLeft
+	}
+	if m.circle {
+		if strings.EqualFold(m.rightOf(self), strings.TrimSpace(peer)) {
+			return input.EdgeRight
+		}
+		if strings.EqualFold(m.leftOf(self), strings.TrimSpace(peer)) {
+			return input.EdgeLeft
+		}
+	}
+	return input.EdgeNone
 }
 
 // usable reports whether the layout can answer neighbour questions. Two-row
