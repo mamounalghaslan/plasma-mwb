@@ -33,6 +33,13 @@ const maxScrollNotches = 50
 // in pixels instead; see smoothV120PerPixel.
 const wheelNotch = 120
 
+// peerAspect is the width/height ratio assumed for the Windows screen. The
+// protocol never says how big the peer's screen is, and absolute coordinates
+// stretch over its full width and height, so without this a wide desktop
+// (32:9) drives a 16:9 peer at half speed horizontally. 16:9 is by far the
+// most common Windows display shape; a 16:9 desktop is unaffected.
+const peerAspect = 16.0 / 9
+
 // buttonMsg is the WM_* pair and X-button index for one evdev button.
 type buttonMsg struct {
 	down, up int32
@@ -162,7 +169,7 @@ func (c *Controller) Enter(edge input.Edge, x, y int32) error {
 // leaves the cursor pinned is still sent: it keeps the peer's pointer where we
 // think it is, and the caller decides what a pinned edge means.
 func (c *Controller) Motion(dx, dy float64) (input.Edge, error) {
-	sx, sy := c.Mapper.ScaleDeltaF(dx, dy)
+	sx, sy := c.Mapper.ScaleDeltaAspect(dx, dy, peerAspect)
 	c.cursor.ApplyDelta(sx, sy)
 	err := c.emit(c.mouse(protocol.WM_MOUSEMOVE, 0))
 	return c.cursor.PinnedEdge(), err

@@ -738,3 +738,24 @@ func TestNoRepeatWithoutDo(t *testing.T) {
 		t.Errorf("scheduled %d timers without a Do seam", len(clk.timers))
 	}
 }
+
+// A 32:9 zone drives the (assumed 16:9) peer at the same on-screen speed in
+// both axes: crossing the peer's full width takes 16/9 of the pixels it takes
+// to cross its full height.
+func TestMotionFromAWideZoneKeepsBothAxesAtOneSpeed(t *testing.T) {
+	c, _ := newController()
+	c.Mapper = input.NewMapper(display.Rect{W: 5120, H: 1440}, display.Rect{})
+	mustNil(t, c.Enter(input.EdgeRight, 0, 0))
+	x0, y0 := c.Position()
+	_, err := c.Motion(1000, 0)
+	mustNil(t, err)
+	_, err = c.Motion(0, 1000)
+	mustNil(t, err)
+	x1, y1 := c.Position()
+	dx, dy := float64(x1-x0), float64(y1-y0) // ABS units moved per axis
+	// On the peer, distance = units/absMax * (width or height); width is
+	// 16/9 of height, so equal distance means dx*16/9 == dy.
+	if got := dx * 16 / 9; got < dy-2 || got > dy+2 {
+		t.Errorf("1000 px: x moved %v units (%v in height terms), y moved %v; want equal", dx, got, dy)
+	}
+}

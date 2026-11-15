@@ -147,6 +147,26 @@ func (m Mapper) ScaleDeltaF(dx, dy float64) (float64, float64) {
 	return sx, sy
 }
 
+// ScaleDeltaAspect is ScaleDeltaF for a peer screen whose shape differs from
+// the desktop's. The ABS range always covers the peer's full width and full
+// height, so scaling each axis by this desktop's own width and height moves
+// the peer's pointer at different speeds per axis whenever the two screens'
+// aspect ratios differ: from a 32:9 screen to a 16:9 one, horizontal motion
+// runs at half the vertical speed.
+//
+// The vertical axis keeps ScaleDeltaF's scale. The horizontal axis is
+// rescaled so one local pixel covers the same distance on the peer in both
+// directions, given the peer's width/height ratio peerAspect. A non-positive
+// peerAspect falls back to ScaleDeltaF.
+func (m Mapper) ScaleDeltaAspect(dx, dy, peerAspect float64) (float64, float64) {
+	sx, sy := m.ScaleDeltaF(dx, dy)
+	if peerAspect <= 0 || m.desktop.H <= 0 {
+		return sx, sy
+	}
+	localAspect := float64(m.desktop.W) / float64(m.desktop.H)
+	return sx * localAspect / peerAspect, sy
+}
+
 // Cursor remembers the last absolute position written to the virtual mouse so
 // relative motion can be replayed as absolute positioning. The uinput device
 // stays ABS-only; libinput classifies a mixed ABS/REL pointer unpredictably.
