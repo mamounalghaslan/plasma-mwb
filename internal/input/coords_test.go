@@ -291,3 +291,17 @@ func TestCursorStartsAwayFromEveryEdge(t *testing.T) {
 		t.Errorf("centred cursor is pinned to %v, want no edge", got)
 	}
 }
+
+func TestScaleDeltaFKeepsFractionalPixels(t *testing.T) {
+	m := NewMapper(display.Rect{W: 1920, H: 1080}, display.Rect{})
+	sx, sy := m.ScaleDeltaF(0.5, -0.25)
+	if want := 0.5 / 1920 * absMax; math.Abs(sx-want) > 1e-9 {
+		t.Errorf("sx = %v, want %v", sx, want)
+	}
+	if want := -0.25 / 1080 * absMax; math.Abs(sy-want) > 1e-9 {
+		t.Errorf("sy = %v, want %v", sy, want)
+	}
+	if x, y := (Mapper{}).ScaleDeltaF(3, 4); x != 0 || y != 0 {
+		t.Errorf("zero desktop: got (%v, %v), want (0, 0)", x, y)
+	}
+}

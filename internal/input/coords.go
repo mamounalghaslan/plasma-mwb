@@ -130,11 +130,20 @@ func RelativeDelta(x, y int32) (int32, int32) {
 // desktop, so desktop is what converts pixels to ABS units. Scaling by the
 // target would make one remote pixel cover more than one local pixel.
 func (m Mapper) ScaleDelta(dx, dy int32) (float64, float64) {
+	return m.ScaleDeltaF(float64(dx), float64(dy))
+}
+
+// ScaleDeltaF is ScaleDelta for deltas that are already fractional pixels.
+//
+// A local pointer reports accelerated motion such as 0.6 or 3.9 pixels per
+// event. Truncating that to an int32 before scaling would throw away most of
+// a slow movement, so the outbound path feeds the float straight through.
+func (m Mapper) ScaleDeltaF(dx, dy float64) (float64, float64) {
 	if m.desktop.W <= 0 || m.desktop.H <= 0 {
 		return 0, 0
 	}
-	sx := float64(dx) / float64(m.desktop.W) * absMax
-	sy := float64(dy) / float64(m.desktop.H) * absMax
+	sx := dx / float64(m.desktop.W) * absMax
+	sy := dy / float64(m.desktop.H) * absMax
 	return sx, sy
 }
 

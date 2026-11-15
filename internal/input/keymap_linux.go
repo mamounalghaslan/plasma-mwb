@@ -112,6 +112,18 @@ const (
 	KEY_LEFTMETA   uint16 = 125
 	KEY_RIGHTMETA  uint16 = 126
 	KEY_COMPOSE    uint16 = 127
+	KEY_F13        uint16 = 183
+	KEY_F14        uint16 = 184
+	KEY_F15        uint16 = 185
+	KEY_F16        uint16 = 186
+	KEY_F17        uint16 = 187
+	KEY_F18        uint16 = 188
+	KEY_F19        uint16 = 189
+	KEY_F20        uint16 = 190
+	KEY_F21        uint16 = 191
+	KEY_F22        uint16 = 192
+	KEY_F23        uint16 = 193
+	KEY_F24        uint16 = 194
 	KEY_MAX        uint16 = 0x2ff
 )
 
@@ -157,6 +169,59 @@ func init() {
 	for vk := int32(0x30); vk <= 0x39; vk++ {
 		vkMap[vk] = digits[vk-0x30]
 	}
+	// F13-F24: VK 0x7C-0x87. evdev numbers them 183-194, apart from F1-F12.
+	for i := int32(0); i < 12; i++ {
+		vkMap[0x7C+i] = KEY_F13 + uint16(i)
+	}
+
+	// Invert vkMap for the outbound direction. vkMap is one-to-one, so the
+	// inverse is exact; see keyCodeAliases for the evdev codes that have no
+	// VK of their own.
+	keyCodeToVK = make(map[uint16]int32, len(vkMap)+len(keyCodeAliases))
+	for vk, code := range vkMap {
+		keyCodeToVK[code] = vk
+	}
+	for code, vk := range keyCodeAliases {
+		keyCodeToVK[code] = vk
+	}
+}
+
+// keyCodeToVK is the inverse of vkMap, built in init.
+var keyCodeToVK map[uint16]int32
+
+// keyCodeAliases holds evdev keys that share a Windows VK with another key.
+// Windows tells the two apart by the extended bit, not by the VK, so the
+// numpad Enter sends VK_RETURN just as the main Enter does and is marked in
+// extendedKeys. vkMap cannot hold it because it is keyed by VK.
+var keyCodeAliases = map[uint16]int32{
+	KEY_KPENTER: 0x0D, // VK_RETURN, extended
+}
+
+// extendedKeys is the set of evdev keys that Windows reports with
+// LLKHF_EXTENDED: the right-hand Ctrl and Alt, the navigation cluster, the
+// numpad Enter and Divide, the Windows and menu keys, Print Screen and Pause.
+// Sending the plain VK for one of these makes Windows read it as the numpad or
+// left-hand twin, so Right Alt would stop acting as AltGr and the arrow keys
+// would turn into numpad digits.
+var extendedKeys = map[uint16]struct{}{
+	KEY_RIGHTCTRL: {}, KEY_RIGHTALT: {},
+	KEY_INSERT: {}, KEY_DELETE: {}, KEY_HOME: {}, KEY_END: {},
+	KEY_PAGEUP: {}, KEY_PAGEDOWN: {},
+	KEY_UP: {}, KEY_DOWN: {}, KEY_LEFT: {}, KEY_RIGHT: {},
+	KEY_KPENTER: {}, KEY_KPSLASH: {},
+	KEY_LEFTMETA: {}, KEY_RIGHTMETA: {}, KEY_COMPOSE: {},
+	KEY_SYSRQ: {}, KEY_PAUSE: {},
+}
+
+// KeyCodeToVK is the inverse of VKToKeyCode. extended reports whether the
+// LLKHF_EXTENDED bit must be set on the wire.
+func KeyCodeToVK(code uint16) (vk int32, extended bool, ok bool) {
+	vk, ok = keyCodeToVK[code]
+	if !ok {
+		return 0, false, false
+	}
+	_, extended = extendedKeys[code]
+	return vk, extended, true
 }
 
 // VKToKeyCode maps a Windows Virtual Key code to a platform-specific key code.
