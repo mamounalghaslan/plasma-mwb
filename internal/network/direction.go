@@ -433,8 +433,10 @@ func (m *Machine) OnPeerInput() {
 	m.setDir(DirRemoteHere)
 }
 
-// OnSwitchedBack is called after the handler asked the peer to take control
-// back (NextMachine): this machine is its own again, so re-arm the barrier.
+// OnSwitchedBack is called when the peer stops driving this machine: after
+// the handler asked it to take control back (NextMachine, relative mode), or
+// when it said so itself with HideMouse (absolute mode). This machine is its
+// own again, so re-arm the barrier.
 func (m *Machine) OnSwitchedBack() {
 	if m.dir != DirRemoteHere {
 		return

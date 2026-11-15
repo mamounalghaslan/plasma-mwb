@@ -3,6 +3,7 @@ package network
 
 import (
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -107,6 +108,13 @@ type Handler struct {
 	// nextMachineNoted is set once this connection's NextMachine hint has
 	// been logged; peerLost clears it.
 	nextMachineNoted bool
+
+	// injectedKeys and injectedButtons are what the peer holds down in our
+	// injector: evdev codes pressed and not yet released. A HideMouse hand-back
+	// releases them, as MWB's own receiver does, so a key the peer was
+	// holding when it switched away cannot stay stuck here.
+	injectedKeys    map[uint16]struct{}
+	injectedButtons map[uint16]struct{}
 }
 
 // PeerConn is the part of *Conn the handler needs in order to talk back.
@@ -229,6 +237,8 @@ func (h *Handler) handlePacket(pkt *protocol.Packet) {
 		}
 	case protocol.NextMachine:
 		h.nextMachineFromPeer(pkt)
+	case protocol.HideMouse:
+		h.hideMouseFromPeer(pkt)
 	case protocol.Hello, protocol.Awake, protocol.HandshakeAck:
 		// expected control packets — ignore silently
 	default:
@@ -359,27 +369,27 @@ func (h *Handler) handleMouse(pkt *protocol.Packet) {
 		}
 	case protocol.WM_LBUTTONDOWN:
 		if err = h.move(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonDown(input.BTN_LEFT)
+			err = h.buttonDown(input.BTN_LEFT)
 		}
 	case protocol.WM_LBUTTONUP:
 		if err = h.move(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonUp(input.BTN_LEFT)
+			err = h.buttonUp(input.BTN_LEFT)
 		}
 	case protocol.WM_RBUTTONDOWN:
 		if err = h.move(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonDown(input.BTN_RIGHT)
+			err = h.buttonDown(input.BTN_RIGHT)
 		}
 	case protocol.WM_RBUTTONUP:
 		if err = h.move(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonUp(input.BTN_RIGHT)
+			err = h.buttonUp(input.BTN_RIGHT)
 		}
 	case protocol.WM_MBUTTONDOWN:
 		if err = h.move(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonDown(input.BTN_MIDDLE)
+			err = h.buttonDown(input.BTN_MIDDLE)
 		}
 	case protocol.WM_MBUTTONUP:
 		if err = h.move(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonUp(input.BTN_MIDDLE)
+			err = h.buttonUp(input.BTN_MIDDLE)
 		}
 	case protocol.WM_MOUSEWHEEL:
 		delta := md.WheelDelta / 120
@@ -396,6 +406,71 @@ func (h *Handler) handleMouse(pkt *protocol.Packet) {
 	if err != nil {
 		slog.Error("mouse input error", "err", err)
 	}
+}
+
+// buttonDown injects a press and remembers it for releaseInjected.
+func (h *Handler) buttonDown(btn uint16) error {
+	if err := h.Mouse.ButtonDown(btn); err != nil {
+		return err
+	}
+	if h.injectedButtons == nil {
+		h.injectedButtons = make(map[uint16]struct{})
+	}
+	h.injectedButtons[btn] = struct{}{}
+	return nil
+}
+
+// buttonUp injects a release and forgets the press.
+func (h *Handler) buttonUp(btn uint16) error {
+	delete(h.injectedButtons, btn)
+	return h.Mouse.ButtonUp(btn)
+}
+
+// releaseInjected releases every key and button the peer still holds in our
+// injector, in code order, and forgets them. Every release is attempted.
+func (h *Handler) releaseInjected() {
+	keys := make([]uint16, 0, len(h.injectedKeys))
+	for k := range h.injectedKeys {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	buttons := make([]uint16, 0, len(h.injectedButtons))
+	for b := range h.injectedButtons {
+		buttons = append(buttons, b)
+	}
+	slices.Sort(buttons)
+	h.injectedKeys, h.injectedButtons = nil, nil
+	for _, k := range keys {
+		if err := h.Keyboard.KeyUp(k); err != nil {
+			slog.Debug("releasing a held key failed", "code", k, "err", err)
+		}
+	}
+	for _, b := range buttons {
+		if err := h.Mouse.ButtonUp(b); err != nil {
+			slog.Debug("releasing a held button failed", "button", b, "err", err)
+		}
+	}
+}
+
+// hideMouseFromPeer handles HideMouse, which the peer sends the machine it
+// stops driving. In MWB's default absolute mode the peer decides the switch
+// back itself, so this is the only notice that it has: while the peer drives
+// us it is the hand-back, and the barrier is re-armed exactly as after our
+// own switch-back request. Like MWB's receiver, it also releases whatever the
+// peer left held here. In any other direction, or addressed to another
+// machine, it changes nothing.
+func (h *Handler) hideMouseFromPeer(pkt *protocol.Packet) {
+	if pkt.Des != h.localMachineID() && pkt.Des != protocol.IDAll {
+		slog.Debug("ignoring HideMouse for another machine", "des", pkt.Des)
+		return
+	}
+	m := h.machine()
+	if m.Dir() != DirRemoteHere {
+		slog.Debug("ignoring HideMouse", "direction", m.Dir())
+		return
+	}
+	h.releaseInjected()
+	m.OnSwitchedBack()
 }
 
 // switchBackIfAtEdge hands control to the peer when the pointer runs into the
@@ -521,8 +596,12 @@ func (h *Handler) handleKeyboard(pkt *protocol.Packet) {
 	isUp := (kd.DwFlags & protocol.LLKHF_UP) != 0
 	if isUp {
 		err = h.Keyboard.KeyUp(keyCode)
-	} else {
-		err = h.Keyboard.KeyDown(keyCode)
+		delete(h.injectedKeys, keyCode)
+	} else if err = h.Keyboard.KeyDown(keyCode); err == nil {
+		if h.injectedKeys == nil {
+			h.injectedKeys = make(map[uint16]struct{})
+		}
+		h.injectedKeys[keyCode] = struct{}{}
 	}
 	if err != nil {
 		slog.Error("keyboard input error", "err", err)

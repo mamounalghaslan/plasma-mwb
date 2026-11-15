@@ -1200,3 +1200,124 @@ func TestNextMachineFromPeerLogsOnce(t *testing.T) {
 		t.Errorf("logged %d lines after a reconnect, want 2", n)
 	}
 }
+
+// hideMouse builds the HideMouse the peer sends the machine it stops driving.
+func hideMouse(des uint32) *protocol.Packet {
+	return &protocol.Packet{Type: protocol.HideMouse, Src: peerID, Des: des}
+}
+
+// peerKey builds a key packet from the peer addressed to us.
+func peerKey(vk int32, up bool) *protocol.Packet {
+	pkt := &protocol.Packet{Type: protocol.Keyboard, Src: peerID, Des: 4242}
+	pkt.Keyboard.WVk = vk
+	if up {
+		pkt.Keyboard.DwFlags = protocol.LLKHF_UP
+	}
+	return pkt
+}
+
+// TestHandlerHideMouseEndsRemoteHere: in MWB's default absolute mode Windows
+// decides the switch back itself and tells the machine it leaves only with
+// HideMouse. That is the hand-back: go Local, re-arm the barrier once, and
+// release whatever the peer left held in our injector.
+func TestHandlerHideMouseEndsRemoteHere(t *testing.T) {
+	for _, des := range []uint32{4242, protocol.IDAll} {
+		hd, dh, dev, dirs := handlerWithMachine(t)
+		hd.HandlePacket(mouseTo(4242, 2000, 30000)) // absolute: Windows drives us
+		if got := hd.Machine().Dir(); got != DirRemoteHere {
+			t.Fatalf("des %d: Dir() = %v after the peer's packet, want remote-here", des, got)
+		}
+		hd.HandlePacket(peerKey(0x41, false)) // A held
+		down := mouseTo(4242, 2000, 30000)
+		down.Mouse.DwFlags = protocol.WM_LBUTTONDOWN
+		hd.HandlePacket(down)
+
+		hd.HandlePacket(hideMouse(des))
+
+		if got := hd.Machine().Dir(); got != DirLocal {
+			t.Fatalf("des %d: Dir() = %v after HideMouse, want local", des, got)
+		}
+		dh.wantOps(t, "disable", "enable")
+		if !reflect.DeepEqual(*dirs, []Direction{DirRemoteHere, DirLocal}) {
+			t.Errorf("des %d: OnDirection calls = %v", des, *dirs)
+		}
+		keyA, _ := input.VKToKeyCode(0x41)
+		if !reflect.DeepEqual(dev.KeyUps, []uint16{keyA}) {
+			t.Errorf("des %d: key-ups = %v, want [%d]", des, dev.KeyUps, keyA)
+		}
+		if !reflect.DeepEqual(dev.ButtonUps, []uint16{input.BTN_LEFT}) {
+			t.Errorf("des %d: button-ups = %v, want [BTN_LEFT]", des, dev.ButtonUps)
+		}
+		if len(dh.peer.sent) != 0 {
+			t.Errorf("des %d: sent %d packets to the peer", des, len(dh.peer.sent))
+		}
+	}
+}
+
+// TestHandlerReleasesOnlyStillHeldOnHideMouse: a key or button the peer
+// already released is not released a second time.
+func TestHandlerReleasesOnlyStillHeldOnHideMouse(t *testing.T) {
+	hd, _, dev, _ := handlerWithMachine(t)
+	hd.HandlePacket(mouseTo(4242, 2000, 30000))
+	hd.HandlePacket(peerKey(0x41, false))
+	hd.HandlePacket(peerKey(0x41, true))
+	ups := len(dev.KeyUps)
+
+	hd.HandlePacket(hideMouse(4242))
+
+	if len(dev.KeyUps) != ups {
+		t.Errorf("key-ups = %v, want no extra release", dev.KeyUps)
+	}
+}
+
+// TestHandlerHideMouseForAnotherMachineIgnored: a HideMouse addressed to a
+// third machine says nothing about us.
+func TestHandlerHideMouseForAnotherMachineIgnored(t *testing.T) {
+	hd, dh, dev, _ := handlerWithMachine(t)
+	hd.HandlePacket(mouseTo(4242, 2000, 30000))
+	hd.HandlePacket(peerKey(0x41, false))
+
+	hd.HandlePacket(hideMouse(9999))
+
+	if got := hd.Machine().Dir(); got != DirRemoteHere {
+		t.Errorf("Dir() = %v, want remote-here", got)
+	}
+	dh.wantOps(t, "disable")
+	if len(dev.KeyUps) != 0 {
+		t.Errorf("released keys %v on someone else's HideMouse", dev.KeyUps)
+	}
+}
+
+// TestHandlerHideMouseOutsideRemoteHereIgnored: while we drive the peer, or
+// while each machine drives itself, HideMouse changes nothing.
+func TestHandlerHideMouseOutsideRemoteHereIgnored(t *testing.T) {
+	t.Run("here-remote", func(t *testing.T) {
+		hd, dh, _, dirs := handlerWithMachine(t)
+		dh.m.OnActivated(1, 1925, 300)
+		sent := len(dh.peer.sent)
+
+		hd.HandlePacket(hideMouse(4242))
+
+		if got := hd.Machine().Dir(); got != DirHereRemote {
+			t.Errorf("Dir() = %v, want here-remote", got)
+		}
+		dh.wantOps(t)
+		if len(dh.peer.sent) != sent {
+			t.Errorf("sent %d packets", len(dh.peer.sent)-sent)
+		}
+		if !reflect.DeepEqual(*dirs, []Direction{DirHereRemote}) {
+			t.Errorf("OnDirection calls = %v", *dirs)
+		}
+	})
+	t.Run("local", func(t *testing.T) {
+		hd, dh, _, dirs := handlerWithMachine(t)
+		hd.HandlePacket(hideMouse(4242))
+		if got := hd.Machine().Dir(); got != DirLocal {
+			t.Errorf("Dir() = %v, want local", got)
+		}
+		dh.wantOps(t)
+		if len(*dirs) != 0 {
+			t.Errorf("OnDirection calls = %v", *dirs)
+		}
+	})
+}
