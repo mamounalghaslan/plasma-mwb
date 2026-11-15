@@ -255,6 +255,11 @@ func (m *Machine) OnActivated(id uint32, x, y float64) {
 	}
 	m.activationID = id
 	m.lastPinned = input.EdgeNone
+	// The handler's hand-back throttle (lastSwitch) is deliberately not set
+	// on Local -> HereRemote. It exists to ignore stragglers after asking the
+	// peer to take control, and here there are none to ignore: while we
+	// drive the peer only a Mouse packet addressed to us counts as a
+	// takeover, and that is always the Windows user crossing back.
 	m.setDir(DirHereRemote)
 
 	pending := m.pending

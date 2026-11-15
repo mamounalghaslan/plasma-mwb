@@ -290,9 +290,12 @@ drag on this side is KWin's to end. Click once to drop it, or update KWin.
 ## Known limitations
 
 - **A dead link can still read as "connected."** `RecvPacket` sets no read
-  deadline, so if the peer vanishes without closing the socket, the state can
-  remain `connected` with no traffic flowing. Disconnect and reconnect from the
-  widget to recover.
+  deadline, so if the peer vanishes without closing the socket while nothing is
+  being sent, the state can remain `connected` with no traffic flowing.
+  Disconnect and reconnect from the widget to recover. Sends do time out: a
+  packet that cannot be written within 2 seconds closes the connection, so
+  while this machine drives Windows a vanished peer hands the pointer back at
+  once and the daemon starts reconnecting.
 - **Wayland only** in practice; developed and used on Plasma 6 / Wayland.
 
 ## Security
