@@ -75,6 +75,9 @@ func run() error {
 	configPath := flag.String("config", "", "path to config.toml (default ~/.config/plasma-mwb/config.toml)")
 	fake := flag.Bool("fake", false, "publish synthetic state on D-Bus; no network, no uinput")
 	probe := flag.Bool("probe-uinput", false, "create the virtual devices, report, and exit")
+	probeCap := flag.String("probe-capture", "", "open an input-capture session, arm the given edge (left|right|top|bottom), print the events, and exit")
+	probeTimeout := flag.Duration("timeout", 30*time.Second, "with --probe-capture: how long to wait for the pointer to reach the edge")
+	restoreToken := flag.String("restore-token", "", "with --probe-capture: restore token from a previous run, to skip the consent dialog")
 	debug := flag.Bool("debug", false, "enable debug logging")
 	flag.Parse()
 
@@ -90,6 +93,12 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// Handled before config loading, like --probe-uinput. The signal context
+	// matters here: Ctrl+C must still hand the pointer back.
+	if *probeCap != "" {
+		return probeCapture(ctx, *probeCap, *probeTimeout, *restoreToken)
+	}
 
 	if *configPath == "" {
 		*configPath = config.DefaultPath()

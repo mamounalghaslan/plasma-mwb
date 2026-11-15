@@ -150,6 +150,9 @@ make uninstall # remove all three
 | `--debug` | Debug logging |
 | `--fake` | Publish synthetic state on D-Bus; no network, no uinput. For working on the applet without a Windows peer |
 | `--probe-uinput` | Create the virtual devices, report, and exit. For diagnosing permissions |
+| `--probe-capture EDGE` | Capture the local mouse and keyboard at `left`, `right`, `top` or `bottom` and print what arrives. See Diagnostics |
+| `--timeout DURATION` | With `--probe-capture`: how long to wait for the pointer to reach the edge (default `30s`) |
+| `--restore-token TOKEN` | With `--probe-capture`: the token a previous run printed, to skip the permission dialog |
 
 When working on the QML, remember that `plasmawindowed local.mwb` reads
 `~/.local/share/plasma/plasmoids/local.mwb`, **never** the source tree. Always
@@ -158,6 +161,22 @@ testing the previously installed code.
 
 Note that `--fake` pins `Configured` to true. Anything that depends on the
 unconfigured state has to be exercised against a real daemon.
+
+## Diagnostics
+
+`mwbd --probe-uinput` creates and destroys the virtual mouse and keyboard, which
+shows whether `/dev/uinput` is usable.
+
+`mwbd --probe-capture right` checks the other direction, taking this machine's
+mouse and keyboard through the desktop's InputCapture portal. It arms a barrier
+on the chosen edge; push the pointer into that edge and it prints each motion,
+button, scroll and key it receives. Press Escape, wait out `--timeout`, or use
+KWin's own escape hatch, Meta+Shift+Escape, and the pointer is put back just
+inside the edge. Ctrl+C does the same.
+
+The first run shows a one-time permission dialog from the desktop and prints a
+restore token. Pass it as `--restore-token TOKEN` next time to skip the dialog.
+Needs a Wayland session on Plasma 6.1 or newer.
 
 ## Troubleshooting
 
