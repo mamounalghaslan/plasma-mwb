@@ -233,6 +233,47 @@ permissions.
 **Changes to the applet don't appear.** Restart `plasmashell` — see the note
 under Install.
 
+### Controlling Windows from this machine
+
+**The pointer is stuck on Windows.** Press Meta+Shift+Escape: KWin ends the
+capture and the pointer comes back here. Crossing the edge again captures
+again. The daemon also hands the pointer back by itself whenever the capture
+can no longer work: the link to Windows drops, the portal or the compositor
+restarts, the monitor with the barrier goes away, or the daemon is stopped.
+
+**The permission dialog keeps coming back.** Tick the remember option in the
+dialog. Without it the desktop issues no restore token, so the dialog is shown
+again every time the daemon starts or rebuilds its session.
+
+**"permission denied in the portal dialog".** The dialog was refused. The
+daemon will not ask again until you untick and tick **Let this machine control
+the Windows machine** in the widget's settings.
+
+**"cannot tell which edge leads to …" or "edge is shared with another
+output".** The daemon could not work out which screen edge faces Windows from
+the layout Mouse Without Borders shares, or the edge it picked is shared by two
+monitors. Set `control_edge` (`left`, `right`, `top` or `bottom`) in
+`config.toml`.
+
+**"input capture portal not available".** The desktop has no InputCapture
+portal: it needs Plasma 6.1 or newer on Wayland. Windows can still drive this
+machine.
+
+**"the input capture session ended".** The portal or the compositor went away
+under the daemon. It hands the pointer back and keeps trying to open a new
+session; the message clears once it has.
+
+**The pointer will not come back from Windows / the log mentions
+NextMachine.** Turn off **Move mouse relatively** in Mouse Without Borders on
+Windows. In that mode Windows asks this machine to switch instead of switching
+itself, which the daemon does not support; it logs this once per connection.
+
+**A window stays stuck to the pointer after crossing mid-drag.** KWin 6.7.x can
+start the capture while a mouse button is held; this is a compositor issue,
+fixed in later KWin. The daemon never replays that press on Windows, and
+releases any button Windows saw pressed when the pointer comes back, but the
+drag on this side is KWin's to end. Click once to drop it, or update KWin.
+
 ## Known limitations
 
 - **A dead link can still read as "connected."** `RecvPacket` sets no read
