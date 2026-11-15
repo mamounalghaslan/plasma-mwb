@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -43,7 +44,7 @@ type Config struct {
 }
 
 // controlEdges are the values control_edge accepts, spelled as input.Edge
-// prints them.
+// prints them. Load does not reject anything else: see the check there.
 var controlEdges = []string{"left", "right", "top", "bottom"}
 
 // ConnectOnStart reports whether the daemon should dial the host as soon as it
@@ -133,8 +134,13 @@ func Load(path string) (*Config, error) {
 	if cfg.Host == "" {
 		return nil, fmt.Errorf("config: host is required")
 	}
-	if cfg.ControlEdge != "" && !slices.Contains(controlEdges, cfg.ControlEdge) {
-		return nil, fmt.Errorf("config: control_edge = %q; want one of %v, or leave it unset", cfg.ControlEdge, controlEdges)
+	if cfg.ControlEdge != "" && !slices.Contains(controlEdges, cfg.ControlEdge) && !cfg.ControlWindows {
+		// Unused while reverse control is off, so it must not keep the
+		// daemon from starting. With control_windows on, the capture runner
+		// reports it as a capture: LastError the widget shows. The value is
+		// kept either way, so a Save leaves the user's file as written.
+		slog.Warn("config: ignoring control_edge while control_windows is off",
+			"control_edge", cfg.ControlEdge, "want", controlEdges)
 	}
 	if cfg.Port == 0 {
 		cfg.Port = 15100

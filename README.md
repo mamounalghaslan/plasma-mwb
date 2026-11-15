@@ -133,7 +133,7 @@ expose:
 | `autoconnect` | Set to `false` to start disconnected and wait for you to press Connect in the widget. Defaults to `true`. Setting a host from the widget still connects, since that is an explicit action. |
 | `target_screen` | Confine the remote pointer to one output (a connector name such as `HDMI-A-1`) instead of the whole desktop. Unset means the whole desktop. |
 | `control_windows` | Set to `true` to let this machine drive the Windows machine: a barrier is armed on the screen edge that leads to it, and pushing the pointer through hands this machine's mouse and keyboard over. Defaults to `false`. Also set by the widget's "Let this machine control the Windows machine" checkbox. Plasma asks for permission the first time; tick the remember option in that dialog so it is not asked again. Meta+Shift+Escape takes the pointer back at any time. Needs Plasma 6.1 or newer on Wayland. |
-| `control_edge` | Which edge leads to Windows: `left`, `right`, `top` or `bottom`. Unset means "work it out from the machine layout Mouse Without Borders shares"; set it if that fails. |
+| `control_edge` | Which edge leads to Windows: `left`, `right`, `top` or `bottom`. Unset means "work it out from the machine layout Mouse Without Borders shares"; set it if that fails. Any other value does not stop the daemon: it is ignored with a warning in the log while `control_windows` is off, and shown in the widget as a `capture: control_edge` error while it is on. |
 | `capture_restore_token` | Written by the daemon after you approve the permission dialog, so it is not shown again. Delete the line to be asked again. |
 
 Never put the security key in this file: `mwbd` **refuses to load** a

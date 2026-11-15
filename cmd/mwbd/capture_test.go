@@ -1620,3 +1620,19 @@ func TestRunnerWiresKeyRepeatThroughDo(t *testing.T) {
 		}
 	})
 }
+
+// A bad control_edge no longer stops the daemon from starting; with reverse
+// control on, the runner reports it as a capture: LastError and opens no
+// portal session.
+func TestRunnerReportsInvalidControlEdge(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "sideways"})
+	x.connect()
+	want := `capture: control_edge: unknown edge "sideways" (want left, right, top or bottom)`
+	x.waitUntil("LastError", func() bool { return x.lastError() != "" })
+	if got := x.lastError(); got != want {
+		t.Errorf("LastError = %q, want %q", got, want)
+	}
+	if n := len(x.openTokens()); n != 0 {
+		t.Errorf("opened %d portal sessions with an invalid edge", n)
+	}
+}

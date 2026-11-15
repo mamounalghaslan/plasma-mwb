@@ -1,7 +1,9 @@
 package config
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -233,10 +235,42 @@ func TestSaveRoundTripsCaptureToken(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsUnknownControlEdge(t *testing.T) {
-	_, err := Load(writeConfig(t, "host = \"10.0.0.5\"\ncontrol_edge = \"sideways\"\n"))
-	if err == nil || !strings.Contains(err.Error(), "control_edge") {
-		t.Fatalf("Load() error = %v, want one naming control_edge", err)
+// captureLog routes slog to a buffer for one test.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &buf
+}
+
+// A bad control_edge must not stop the daemon from starting when reverse
+// control is off: it is not used, so it is only warned about. The value is
+// kept, so a Save does not rewrite the user's file.
+func TestLoadWarnsAboutUnknownControlEdgeWhenControlWindowsOff(t *testing.T) {
+	logs := captureLog(t)
+	cfg, err := Load(writeConfig(t, "host = \"10.0.0.5\"\ncontrol_edge = \"sideways\"\n"))
+	if err != nil {
+		t.Fatalf("Load() error = %v, want the bad control_edge ignored", err)
+	}
+	if cfg.ControlEdge != "sideways" {
+		t.Errorf("ControlEdge = %q, want the file's value kept", cfg.ControlEdge)
+	}
+	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "control_edge") {
+		t.Errorf("log = %q, want a warning naming control_edge", logs.String())
+	}
+}
+
+// With reverse control on, a bad control_edge is the capture runner's to
+// report (as a capture: LastError the widget shows), not a start-up failure.
+func TestLoadKeepsUnknownControlEdgeForTheRunnerWhenControlWindowsOn(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "host = \"10.0.0.5\"\ncontrol_windows = true\ncontrol_edge = \"sideways\"\n"))
+	if err != nil {
+		t.Fatalf("Load() error = %v, want the start-up to go ahead", err)
+	}
+	if cfg.ControlEdge != "sideways" || !cfg.ControlWindows {
+		t.Errorf("ControlEdge = %q, ControlWindows = %v; want sideways, true", cfg.ControlEdge, cfg.ControlWindows)
 	}
 }
 
