@@ -1,0 +1,769 @@
+//go:build linux
+
+// internal/network/direction_test.go
+package network
+
+import (
+	"errors"
+	"math"
+	"reflect"
+	"testing"
+
+	"github.com/mamounalghaslan/plasma-mwb/internal/capture"
+	"github.com/mamounalghaslan/plasma-mwb/internal/capture/ei"
+	"github.com/mamounalghaslan/plasma-mwb/internal/display"
+	"github.com/mamounalghaslan/plasma-mwb/internal/input"
+	"github.com/mamounalghaslan/plasma-mwb/internal/protocol"
+)
+
+// capCall is one recorded CaptureControl call.
+type capCall struct {
+	op   string // "enable", "disable" or "release"
+	id   uint32
+	x, y float64
+}
+
+// fakeCapture records every CaptureControl call in order.
+type fakeCapture struct {
+	calls []capCall
+}
+
+func (f *fakeCapture) Enable() error {
+	f.calls = append(f.calls, capCall{op: "enable"})
+	return nil
+}
+
+func (f *fakeCapture) Disable() error {
+	f.calls = append(f.calls, capCall{op: "disable"})
+	return nil
+}
+
+func (f *fakeCapture) Release(id uint32, x, y float64) error {
+	f.calls = append(f.calls, capCall{op: "release", id: id, x: x, y: y})
+	return nil
+}
+
+func (f *fakeCapture) ops() []string {
+	out := []string{}
+	for _, c := range f.calls {
+		out = append(out, c.op)
+	}
+	return out
+}
+
+func (f *fakeCapture) releases() []capCall {
+	var out []capCall
+	for _, c := range f.calls {
+		if c.op == "release" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+var (
+	// originZone is the brief's reference screen.
+	originZone = capture.Zone{W: 1920, H: 1080}
+	// offsetZone is a screen that does not start at the compositor origin,
+	// as every non-leftmost output in a real layout does.
+	offsetZone = capture.Zone{W: 1920, H: 1080, X: 2000, Y: 100}
+)
+
+func zoneRect(z capture.Zone) display.Rect {
+	return display.Rect{X: int(z.X), Y: int(z.Y), W: int(z.W), H: int(z.H)}
+}
+
+func zoneMapper(z capture.Zone) input.Mapper {
+	return input.NewMapper(zoneRect(z), zoneRect(z))
+}
+
+type dirHarness struct {
+	m       *Machine
+	peer    *ctlPeer
+	cap     *fakeCapture
+	changes []Direction
+}
+
+func newDirHarness(zone capture.Zone, edge input.Edge) *dirHarness {
+	h := &dirHarness{peer: &ctlPeer{}, cap: &fakeCapture{}}
+	h.m = &Machine{
+		Ctrl:     &Controller{Peer: h.peer, Des: ctlPeerID, Mapper: zoneMapper(zone)},
+		Capture:  h.cap,
+		Edge:     edge,
+		Zone:     zone,
+		OnChange: func(d Direction) { h.changes = append(h.changes, d) },
+	}
+	return h
+}
+
+func motion(dx, dy float32) ei.Event { return ei.Event{Kind: ei.Motion, DX: dx, DY: dy} }
+
+func startEmulating(seq uint32) ei.Event {
+	return ei.Event{Kind: ei.StartEmulating, Sequence: seq}
+}
+
+func button(code uint16, pressed bool) ei.Event {
+	return ei.Event{Kind: ei.Button, Button: uint32(code), Pressed: pressed}
+}
+
+func (h *dirHarness) feed(t *testing.T, evs ...ei.Event) {
+	t.Helper()
+	for _, ev := range evs {
+		if err := h.m.OnCaptureEvent(ev); err != nil {
+			t.Fatalf("OnCaptureEvent(%v): %v", ev.Kind, err)
+		}
+	}
+}
+
+func (h *dirHarness) hideMice() int {
+	n := 0
+	for _, p := range h.peer.sent {
+		if p.Type == protocol.HideMouse {
+			n++
+		}
+	}
+	return n
+}
+
+func (h *dirHarness) wantDir(t *testing.T, want Direction) {
+	t.Helper()
+	if got := h.m.Dir(); got != want {
+		t.Fatalf("Dir() = %v, want %v", got, want)
+	}
+}
+
+func (h *dirHarness) wantChanges(t *testing.T, want ...Direction) {
+	t.Helper()
+	if len(want) == 0 && len(h.changes) == 0 {
+		return
+	}
+	if !reflect.DeepEqual(h.changes, want) {
+		t.Fatalf("OnChange calls = %v, want %v", h.changes, want)
+	}
+}
+
+func (h *dirHarness) wantOps(t *testing.T, want ...string) {
+	t.Helper()
+	if want == nil {
+		want = []string{}
+	}
+	if got := h.cap.ops(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("capture calls = %v, want %v", got, want)
+	}
+}
+
+func near(a, b float64) bool { return math.Abs(a-b) < 1e-6 }
+
+func wantRelease(t *testing.T, c capCall, id uint32, x, y float64) {
+	t.Helper()
+	if c.op != "release" || c.id != id || !near(c.x, x) || !near(c.y, y) {
+		t.Fatalf("got %+v, want release(%d, %v, %v)", c, id, x, y)
+	}
+}
+
+// pushTo drives the virtual cursor hard into the mirror edge, then once more
+// so the return rule sees it pinned on two consecutive frames.
+func pushTo(t *testing.T, h *dirHarness, dx, dy float32) {
+	t.Helper()
+	h.feed(t, motion(dx, dy))
+	h.wantDir(t, DirHereRemote)
+	h.feed(t, motion(dx, dy))
+}
+
+func TestDirectionString(t *testing.T) {
+	for d, want := range map[Direction]string{
+		DirLocal: "local", DirRemoteHere: "remote-here", DirHereRemote: "here-remote",
+	} {
+		if got := d.String(); got != want {
+			t.Errorf("%d.String() = %q, want %q", int(d), got, want)
+		}
+	}
+}
+
+func TestActivatedEntersHereRemote(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnActivated(1, 5000, 300)
+
+	h.wantDir(t, DirHereRemote)
+	h.wantChanges(t, DirHereRemote)
+	h.wantOps(t)
+	if len(h.peer.sent) != 1 {
+		t.Fatalf("sent %d packets, want the entry move only", len(h.peer.sent))
+	}
+	p := h.peer.sent[0]
+	wx, wy := zoneMapper(originZone).SwitchPoint(input.EdgeRight, 0, 300*65535/1080)
+	if p.Type != protocol.Mouse || p.Mouse.DwFlags != protocol.WM_MOUSEMOVE ||
+		p.Mouse.X != wx || p.Mouse.Y != wy || p.Des != ctlPeerID {
+		t.Errorf("entry packet = %+v (des %d), want WM_MOUSEMOVE at (%d, %d) to %d",
+			p.Mouse, p.Des, wx, wy, ctlPeerID)
+	}
+}
+
+// TestActivatedNormalizesWithinOffsetZone: KWin reports the activation in
+// global compositor coordinates, past the barrier by the crossing delta. Only
+// the position relative to the zone means anything to the peer.
+func TestActivatedNormalizesWithinOffsetZone(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		x, y  float64
+		wantY int32
+	}{
+		{"inside", 3920.1, 640, 540 * 65535 / 1080},
+		{"above the zone", 3920.1, 50, 0},
+		{"below the zone", 3920.1, 5000, 1079 * 65535 / 1080},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDirHarness(offsetZone, input.EdgeRight)
+			h.m.OnActivated(7, tc.x, tc.y)
+			h.wantDir(t, DirHereRemote)
+			wx, _ := zoneMapper(offsetZone).SwitchPoint(input.EdgeRight, 0, 0)
+			p := h.peer.sent[0]
+			if p.Mouse.X != wx || p.Mouse.Y != tc.wantY {
+				t.Errorf("entry at (%d, %d), want (%d, %d)", p.Mouse.X, p.Mouse.Y, wx, tc.wantY)
+			}
+		})
+	}
+}
+
+func TestMotionForwardsWhileHereRemote(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnActivated(1, 1925, 300)
+	h.feed(t, motion(10, 0), button(input.BTN_LEFT, true), button(input.BTN_LEFT, false))
+
+	if len(h.peer.sent) != 4 {
+		t.Fatalf("sent %d packets, want entry + move + down + up", len(h.peer.sent))
+	}
+	for i, p := range h.peer.sent {
+		if p.Des != ctlPeerID {
+			t.Errorf("packet %d addressed to %d, want %d", i, p.Des, ctlPeerID)
+		}
+	}
+	if f := h.peer.sent[2].Mouse.DwFlags; f != protocol.WM_LBUTTONDOWN {
+		t.Errorf("packet 2 flags 0x%X, want WM_LBUTTONDOWN", f)
+	}
+	h.wantDir(t, DirHereRemote)
+	h.wantChanges(t, DirHereRemote)
+}
+
+func TestReturnRequiresPinnedTwice(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnActivated(1, 1925, 300)
+
+	// One big move reaches the peer's left edge: not a switch yet.
+	h.feed(t, motion(-500, 0))
+	if x, _ := h.m.Ctrl.Position(); x != 0 {
+		t.Fatalf("cursor x = %d, want pinned at 0", x)
+	}
+	h.wantDir(t, DirHereRemote)
+
+	// Still pinned, but moving along the edge rather than into it.
+	h.feed(t, motion(0, 5))
+	h.wantDir(t, DirHereRemote)
+	h.wantOps(t)
+
+	_, cy := h.m.Ctrl.Position()
+	h.feed(t, motion(-1, 0))
+
+	h.wantDir(t, DirLocal)
+	h.wantChanges(t, DirHereRemote, DirLocal)
+	if last := h.peer.sent[len(h.peer.sent)-1]; last.Type != protocol.HideMouse {
+		t.Errorf("last packet %v, want HideMouse", last.Type)
+	}
+	h.wantOps(t, "release")
+	wantRelease(t, h.cap.calls[0], 1, 1918, float64(cy)*1080/65535)
+}
+
+// TestReturnReleasesForEachEdge checks the release point in global
+// coordinates on a zone that does not start at the origin: 2 px inside the
+// armed edge, the other axis carried over from the peer's cursor.
+func TestReturnReleasesForEachEdge(t *testing.T) {
+	z := offsetZone
+	for _, tc := range []struct {
+		edge   input.Edge
+		ax, ay float64 // activation point, just past the edge
+		dx, dy float32 // the push back towards us
+		relX   func(cx, cy int32) float64
+		relY   func(cx, cy int32) float64
+	}{
+		{input.EdgeRight, 3920.1, 640, -5000, 0,
+			func(_, _ int32) float64 { return 3918 },
+			func(_, cy int32) float64 { return 100 + float64(cy)*1080/65535 }},
+		{input.EdgeLeft, 1999.9, 640, 5000, 0,
+			func(_, _ int32) float64 { return 2002 },
+			func(_, cy int32) float64 { return 100 + float64(cy)*1080/65535 }},
+		{input.EdgeTop, 2960, 99.9, 0, 5000,
+			func(cx, _ int32) float64 { return 2000 + float64(cx)*1920/65535 },
+			func(_, _ int32) float64 { return 102 }},
+		{input.EdgeBottom, 2960, 1180.1, 0, -5000,
+			func(cx, _ int32) float64 { return 2000 + float64(cx)*1920/65535 },
+			func(_, _ int32) float64 { return 1178 }},
+	} {
+		t.Run(tc.edge.String(), func(t *testing.T) {
+			h := newDirHarness(z, tc.edge)
+			h.m.OnActivated(4, tc.ax, tc.ay)
+			h.wantDir(t, DirHereRemote)
+			pushTo(t, h, tc.dx, tc.dy)
+			h.wantDir(t, DirLocal)
+			cx, cy := h.m.Ctrl.Position()
+			h.wantOps(t, "release")
+			wantRelease(t, h.cap.calls[0], 4, tc.relX(cx, cy), tc.relY(cx, cy))
+		})
+	}
+}
+
+func TestReturnIgnoresOtherEdges(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnActivated(1, 1925, 540)
+	for _, d := range [][2]float32{{0, -5000}, {0, 5000}, {5000, 0}} {
+		for i := 0; i < 3; i++ {
+			h.feed(t, motion(d[0], d[1]))
+		}
+		h.wantDir(t, DirHereRemote)
+		// Back off the edge so the next one is reached cleanly.
+		h.feed(t, motion(-d[0]/10, -d[1]/10))
+	}
+	h.wantOps(t)
+	h.wantChanges(t, DirHereRemote)
+}
+
+func TestDisabledReturnsLocalAndReEnables(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnActivated(1, 1925, 300)
+	h.m.OnDisabled()
+
+	h.wantDir(t, DirLocal)
+	h.wantChanges(t, DirHereRemote, DirLocal)
+	if h.hideMice() != 1 {
+		t.Errorf("sent %d HideMouse, want 1", h.hideMice())
+	}
+	h.wantOps(t, "enable")
+}
+
+func TestDeactivatedReturnsLocal(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnActivated(1, 1925, 300)
+	h.m.OnDeactivated(1)
+
+	h.wantDir(t, DirLocal)
+	h.wantChanges(t, DirHereRemote, DirLocal)
+	if h.hideMice() != 1 {
+		t.Errorf("sent %d HideMouse, want 1", h.hideMice())
+	}
+	h.wantOps(t)
+}
+
+func TestPeerInputWhileHereRemoteHandsOver(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnActivated(1, 1925, 300)
+	h.feed(t, button(input.BTN_LEFT, true))
+	_, cy := h.m.Ctrl.Position()
+	before := len(h.peer.sent)
+
+	h.m.OnPeerInput()
+
+	h.wantDir(t, DirRemoteHere)
+	h.wantChanges(t, DirHereRemote, DirRemoteHere)
+	if h.hideMice() != 0 {
+		t.Error("sent HideMouse on a Windows takeover; Windows already switched")
+	}
+	tail := h.peer.sent[before:]
+	if len(tail) != 1 || tail[0].Mouse.DwFlags != protocol.WM_LBUTTONUP {
+		t.Errorf("takeover sent %d packets, want the held button's release only", len(tail))
+	}
+	h.wantOps(t, "release", "disable")
+	wantRelease(t, h.cap.calls[0], 1, 1918, float64(cy)*1080/65535)
+}
+
+func TestPeerInputWhileLocalDisablesCapture(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnPeerInput()
+
+	h.wantDir(t, DirRemoteHere)
+	h.wantChanges(t, DirRemoteHere)
+	h.wantOps(t, "disable")
+	if len(h.peer.sent) != 0 {
+		t.Errorf("sent %d packets, want none", len(h.peer.sent))
+	}
+
+	h.m.OnPeerInput() // further input changes nothing
+	h.wantOps(t, "disable")
+	h.wantChanges(t, DirRemoteHere)
+}
+
+func TestSwitchedBackReEnables(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnSwitchedBack() // not from RemoteHere: nothing to do
+	h.wantOps(t)
+
+	h.m.OnPeerInput()
+	h.m.OnSwitchedBack()
+
+	h.wantDir(t, DirLocal)
+	h.wantChanges(t, DirRemoteHere, DirLocal)
+	h.wantOps(t, "disable", "enable")
+}
+
+func TestPeerLostWhileHereRemote(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnActivated(1, 1925, 300)
+	h.feed(t, button(input.BTN_LEFT, true))
+	before := len(h.peer.sent)
+	h.peer.failAt = h.peer.calls + 1 // the link is already dead
+
+	h.m.OnPeerLost()
+
+	h.wantDir(t, DirLocal)
+	h.wantChanges(t, DirHereRemote, DirLocal)
+	tail := h.peer.sent[before:]
+	if len(tail) != 2 || tail[0].Mouse.DwFlags != protocol.WM_LBUTTONUP || tail[1].Type != protocol.HideMouse {
+		t.Errorf("peer-lost sends = %d packets, want button-up then HideMouse attempted", len(tail))
+	}
+	h.wantOps(t, "release", "disable")
+	if h.cap.calls[0].id != 1 {
+		t.Errorf("released activation %d, want 1", h.cap.calls[0].id)
+	}
+}
+
+// TestPeerLostBeforeActivatedReleases is R12: KWin starts emulating before the
+// portal's Activated reaches us. A teardown in that gap must still hand the
+// pointer back, using the StartEmulating sequence as the activation id.
+func TestPeerLostBeforeActivatedReleases(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.feed(t, startEmulating(5), motion(3, 0))
+	h.m.OnPeerLost()
+
+	h.wantDir(t, DirLocal)
+	h.wantChanges(t)
+	h.wantOps(t, "release", "disable")
+	wantRelease(t, h.cap.calls[0], 5, 1918, 540)
+	if len(h.peer.sent) != 0 {
+		t.Errorf("sent %d packets, want none: we never entered", len(h.peer.sent))
+	}
+}
+
+func TestPeerLostWhileLocalOnlyDisables(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnPeerLost()
+	h.wantOps(t, "disable")
+	h.wantChanges(t)
+
+	h.m.OnPeerInput()
+	h.m.OnPeerLost()
+	h.wantDir(t, DirLocal)
+	h.wantChanges(t, DirRemoteHere, DirLocal)
+}
+
+func TestNilCaptureIsNoop(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.Capture = nil
+
+	h.m.OnActivated(1, 1925, 300)
+	h.wantDir(t, DirLocal)
+	if err := h.m.OnCaptureEvent(motion(5, 0)); err != nil {
+		t.Fatal(err)
+	}
+	h.m.OnDisabled()
+	h.m.OnDeactivated(1)
+	if len(h.peer.sent) != 0 {
+		t.Errorf("sent %d packets with capture off", len(h.peer.sent))
+	}
+
+	h.m.OnPeerInput()
+	h.wantDir(t, DirRemoteHere)
+	h.m.OnSwitchedBack()
+	h.wantDir(t, DirLocal)
+	h.m.OnPeerInput()
+	h.m.OnPeerLost()
+	h.m.SetCaptureEnabled(false)
+	h.m.SetCaptureEnabled(true)
+	h.wantDir(t, DirLocal)
+	h.wantChanges(t, DirRemoteHere, DirLocal, DirRemoteHere, DirLocal)
+}
+
+func TestDisconnectedWhileHereRemote(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnActivated(1, 1925, 300)
+
+	err := h.m.OnCaptureEvent(ei.Event{Kind: ei.Disconnected})
+	if !errors.Is(err, ErrCaptureDisconnected) {
+		t.Fatalf("OnCaptureEvent(Disconnected) = %v, want ErrCaptureDisconnected", err)
+	}
+	h.wantDir(t, DirLocal)
+	h.wantChanges(t, DirHereRemote, DirLocal)
+	if h.hideMice() != 1 {
+		t.Errorf("sent %d HideMouse, want 1", h.hideMice())
+	}
+	h.wantOps(t, "release")
+}
+
+func TestDisconnectedWhileLocalStillSignals(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	err := h.m.OnCaptureEvent(ei.Event{Kind: ei.Disconnected})
+	if !errors.Is(err, ErrCaptureDisconnected) {
+		t.Fatalf("OnCaptureEvent(Disconnected) = %v, want ErrCaptureDisconnected", err)
+	}
+	h.wantOps(t)
+	h.wantChanges(t)
+}
+
+// TestEventsBeforeActivatedAreReplayed is R8: on KWin 6.8 the first motion
+// frames arrive before the portal's Activated. They are the start of the
+// user's movement and must reach the peer, after the entry move.
+func TestEventsBeforeActivatedAreReplayed(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.feed(t, startEmulating(9), motion(10, 0), ei.Event{Kind: ei.Frame}, motion(5, 2))
+	if len(h.peer.sent) != 0 {
+		t.Fatalf("sent %d packets before Activated, want none", len(h.peer.sent))
+	}
+
+	h.m.OnActivated(9, 1925, 300)
+
+	ref, refPeer := newController()
+	ref.Mapper = zoneMapper(originZone)
+	mustNil(t, ref.Enter(input.EdgeRight, 0, 300*65535/1080))
+	_, _ = ref.Motion(10, 0)
+	_, _ = ref.Motion(5, 2)
+
+	if len(h.peer.sent) != 3 {
+		t.Fatalf("sent %d packets, want entry + 2 replayed moves", len(h.peer.sent))
+	}
+	for i := range refPeer.sent {
+		if got, want := h.peer.sent[i].Mouse, refPeer.sent[i].Mouse; got != want {
+			t.Errorf("packet %d = %+v, want %+v", i, got, want)
+		}
+	}
+}
+
+func TestStopEmulatingDropsBuffer(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.feed(t, startEmulating(9), motion(10, 0), ei.Event{Kind: ei.StopEmulating})
+	h.m.OnActivated(9, 1925, 300)
+	if len(h.peer.sent) != 1 {
+		t.Errorf("sent %d packets, want the entry move only", len(h.peer.sent))
+	}
+}
+
+func TestBufferIsBounded(t *testing.T) {
+	for _, tc := range []struct {
+		n, want int
+	}{{256, 257}, {257, 1}} {
+		h := newDirHarness(originZone, input.EdgeRight)
+		h.feed(t, startEmulating(9))
+		for i := 0; i < tc.n; i++ {
+			h.feed(t, motion(0.1, 0))
+		}
+		h.m.OnActivated(9, 1925, 300)
+		if len(h.peer.sent) != tc.want {
+			t.Errorf("%d buffered events: sent %d packets, want %d", tc.n, len(h.peer.sent), tc.want)
+		}
+	}
+}
+
+func TestEventsInLocalWithoutStartAreDropped(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.feed(t, motion(10, 0), button(input.BTN_LEFT, true))
+	h.m.OnActivated(1, 1925, 300)
+	if len(h.peer.sent) != 1 {
+		t.Errorf("sent %d packets, want the entry move only", len(h.peer.sent))
+	}
+}
+
+func TestEventsWhileRemoteHereAreDropped(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnPeerInput()
+	h.feed(t, startEmulating(3), motion(10, 0))
+	if len(h.peer.sent) != 0 {
+		t.Errorf("sent %d packets while Windows drives us", len(h.peer.sent))
+	}
+}
+
+// TestActivatedWhileRemoteHereIsReleased: a barrier hit whose signal was in
+// flight when Windows took over must not flip direction, and must not leave
+// KWin holding the pointer either.
+func TestActivatedWhileRemoteHereIsReleased(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnPeerInput()
+	h.m.OnActivated(3, 1925, 300)
+
+	h.wantDir(t, DirRemoteHere)
+	h.wantChanges(t, DirRemoteHere)
+	h.wantOps(t, "disable", "release")
+	wantRelease(t, h.cap.calls[1], 3, 1919, 300)
+	if len(h.peer.sent) != 0 {
+		t.Errorf("sent %d packets, want none", len(h.peer.sent))
+	}
+}
+
+func TestReactivationWhileHereRemoteLeavesFirst(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnActivated(1, 1925, 300)
+	h.feed(t, button(input.BTN_LEFT, true))
+	before := len(h.peer.sent)
+
+	h.m.OnActivated(2, 1925, 600)
+
+	tail := h.peer.sent[before:]
+	if len(tail) != 3 || tail[0].Mouse.DwFlags != protocol.WM_LBUTTONUP ||
+		tail[1].Type != protocol.HideMouse || tail[2].Mouse.DwFlags != protocol.WM_MOUSEMOVE {
+		t.Fatalf("re-activation sent %d packets, want button-up, HideMouse, entry move", len(tail))
+	}
+	h.wantChanges(t, DirHereRemote)
+
+	pushTo(t, h, -5000, 0)
+	if r := h.cap.releases(); len(r) != 1 || r[0].id != 2 {
+		t.Errorf("releases = %+v, want one for activation 2", r)
+	}
+}
+
+func TestCaptureToggleOffWhileHereRemote(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnActivated(1, 1925, 300)
+
+	h.m.SetCaptureEnabled(false)
+	h.wantDir(t, DirLocal)
+	h.wantChanges(t, DirHereRemote, DirLocal)
+	if h.hideMice() != 1 {
+		t.Errorf("sent %d HideMouse, want 1", h.hideMice())
+	}
+	h.wantOps(t, "release", "disable")
+
+	// The session is going away: late signals must not drive the peer.
+	before := len(h.peer.sent)
+	h.m.OnActivated(2, 1925, 300)
+	h.feed(t, motion(5, 0))
+	h.wantDir(t, DirLocal)
+	if len(h.peer.sent) != before {
+		t.Error("drove the peer after control_windows was turned off")
+	}
+
+	// Turning it back on lifts the latch but leaves arming to the daemon,
+	// which must place barriers and connect EIS before Enable.
+	h.m.SetCaptureEnabled(true)
+	h.wantOps(t, "release", "disable")
+	h.m.OnActivated(3, 1925, 300)
+	h.wantDir(t, DirHereRemote)
+}
+
+func TestCaptureToggleOffBeforeActivatedReleases(t *testing.T) {
+	h := newDirHarness(offsetZone, input.EdgeLeft)
+	h.feed(t, startEmulating(6))
+	h.m.SetCaptureEnabled(false)
+	h.wantOps(t, "release", "disable")
+	wantRelease(t, h.cap.calls[0], 6, 2002, 640)
+}
+
+// TestCaptureToggleOffKeepsRemoteHere: turning reverse control off does not
+// change the fact that Windows is driving this machine.
+func TestCaptureToggleOffKeepsRemoteHere(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnPeerInput()
+	h.m.SetCaptureEnabled(false)
+	h.wantDir(t, DirRemoteHere)
+	h.wantChanges(t, DirRemoteHere)
+
+	h.m.SetCaptureEnabled(true) // the switch-back re-arms, not the toggle
+	h.wantOps(t, "disable", "disable")
+	h.m.OnSwitchedBack()
+	h.wantOps(t, "disable", "disable", "enable")
+}
+
+// TestDisabledOutsideCaptureLeavesArmingAlone: the table re-enables only a
+// capture the backend ended. In Local the daemon owns arming; in RemoteHere
+// the session is disarmed on purpose.
+func TestDisabledOutsideCaptureLeavesArmingAlone(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	h.m.OnDisabled()
+	h.wantOps(t)
+	h.m.OnPeerInput()
+	h.m.OnDisabled()
+	h.wantOps(t, "disable")
+	h.wantDir(t, DirRemoteHere)
+}
+
+func TestActivatedWithoutZoneReleases(t *testing.T) {
+	h := newDirHarness(capture.Zone{}, input.EdgeRight)
+	h.m.OnActivated(4, 1925, 300)
+	h.wantDir(t, DirLocal)
+	h.wantOps(t, "release")
+	wantRelease(t, h.cap.calls[0], 4, 1925, 300)
+	if len(h.peer.sent) != 0 {
+		t.Errorf("sent %d packets with no zone", len(h.peer.sent))
+	}
+}
+
+func TestHasFocusMeansRemoteHere(t *testing.T) {
+	h := newDirHarness(originZone, input.EdgeRight)
+	if h.m.HasFocus() {
+		t.Error("HasFocus in Local")
+	}
+	h.m.OnActivated(1, 1925, 300)
+	if h.m.HasFocus() {
+		t.Error("HasFocus while driving the peer")
+	}
+	h.m.OnPeerInput()
+	if !h.m.HasFocus() {
+		t.Error("no HasFocus while the peer drives us")
+	}
+}
+
+// handlerWithMachine builds a switchHarness handler whose direction machine
+// drives a recording controller.
+func handlerWithMachine(t *testing.T) (*Handler, *dirHarness, *MockInputDevice, *[]Direction) {
+	t.Helper()
+	hd, _, dev := switchHarness(t)
+	dh := newDirHarness(originZone, input.EdgeRight)
+	dh.m.OnChange = nil
+	hd.SetMachine(dh.m)
+	var dirs []Direction
+	hd.OnDirection = func(d Direction) { dirs = append(dirs, d) }
+	return hd, dh, dev, &dirs
+}
+
+// TestHandlerTakeoverFromHereRemote: the Windows user reached their own edge
+// while we were driving. Windows has already switched, so no HideMouse; the
+// pointer is released and capture disarmed before the packet is injected.
+func TestHandlerTakeoverFromHereRemote(t *testing.T) {
+	hd, dh, dev, dirs := handlerWithMachine(t)
+	dh.m.OnActivated(1, 1925, 300)
+	dh.feed(t, button(input.BTN_LEFT, true))
+
+	enter(hd, 2000, 30000)
+
+	if got := hd.Machine().Dir(); got != DirRemoteHere {
+		t.Fatalf("Dir() = %v, want remote-here", got)
+	}
+	if !reflect.DeepEqual(*dirs, []Direction{DirHereRemote, DirRemoteHere}) {
+		t.Errorf("OnDirection calls = %v", *dirs)
+	}
+	if dh.hideMice() != 0 {
+		t.Error("sent HideMouse on a Windows takeover")
+	}
+	dh.wantOps(t, "release", "disable")
+	if len(dev.MouseMoves) != 1 {
+		t.Errorf("injected %d moves, want the takeover packet", len(dev.MouseMoves))
+	}
+}
+
+// TestHandlerDoesNotInjectWhileHereRemote: a peer packet the hand-back throttle
+// keeps from counting as a takeover must not move our pointer while we are
+// driving the peer.
+func TestHandlerDoesNotInjectWhileHereRemote(t *testing.T) {
+	hd, dh, dev, _ := handlerWithMachine(t)
+	useClock(hd)
+	enter(hd, 65432, 30000)
+	push(hd, 2000, 1, 0) // hand back: lastSwitch is now
+	if hd.Machine().Dir() != DirLocal {
+		t.Fatalf("Dir() = %v after the hand-back, want local", hd.Machine().Dir())
+	}
+	dh.m.OnActivated(1, 1925, 300)
+	moves := len(dev.MouseMoves)
+
+	push(hd, 1, 1, 0) // a straggler inside the throttle window
+
+	if hd.Machine().Dir() != DirHereRemote {
+		t.Fatalf("Dir() = %v, want here-remote", hd.Machine().Dir())
+	}
+	if len(dev.MouseMoves) != moves {
+		t.Error("injected a peer packet while driving the peer")
+	}
+}

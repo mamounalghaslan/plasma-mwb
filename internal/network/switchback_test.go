@@ -36,6 +36,19 @@ func (r *recordingPeer) nextMachine() []*protocol.Packet {
 
 const peerID uint32 = 77
 
+// fakeClock stands in for time.Now so throttle tests need no sleeps.
+type fakeClock struct{ t time.Time }
+
+func (c *fakeClock) now() time.Time          { return c.t }
+func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
+
+// useClock freezes h's clock at an arbitrary instant and returns it.
+func useClock(h *Handler) *fakeClock {
+	c := &fakeClock{t: time.Date(2026, 9, 16, 12, 0, 0, 0, time.UTC)}
+	h.now = c.now
+	return c
+}
+
 // switchHarness builds a handler on the real 5760x1200 desktop with the peer to
 // the right, which is the layout the daemon was measured against.
 func switchHarness(t *testing.T) (*Handler, *recordingPeer, *MockInputDevice) {
@@ -154,10 +167,13 @@ func TestSwitchRequestIsThrottled(t *testing.T) {
 // the first request is lost, holding at the edge has to ask again.
 func TestSwitchIsRequestedAgainAfterTheThrottle(t *testing.T) {
 	h, peer, _ := switchHarness(t)
+	clk := useClock(h)
 
 	enter(h, 65432, 30000)
 	push(h, 2000, 1, 0)
-	time.Sleep(switchThrottle + 20*time.Millisecond)
+	clk.advance(switchThrottle - 1)
+	push(h, 1, 1, 0) // still throttled
+	clk.advance(1)
 	push(h, 1, 1, 0)
 
 	if got := len(peer.nextMachine()); got != 2 {

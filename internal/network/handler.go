@@ -68,12 +68,20 @@ type Handler struct {
 	// call — one goroutine throughout.
 	LocalName string
 
-	// OnFocus is called when input focus arrives or leaves, on transitions
-	// only. Optional; a nil sink just means nobody is listening. Called from
-	// ReceiveLoop's goroutine.
-	OnFocus func(bool)
+	// dir owns the direction of input; see SetMachine. It shares the
+	// handler's goroutine (see Machine).
+	dir *Machine
 
-	hasFocus bool
+	// OnDirection is called on every direction transition of Machine,
+	// whatever caused it: peer packets, captured input or portal signals.
+	// Optional; a nil sink just means nobody is listening. Called from
+	// ReceiveLoop's goroutine. It replaces the old boolean focus callback:
+	// DirRemoteHere is what "focus" used to mean.
+	OnDirection func(Direction)
+
+	// now is the clock behind the hand-back throttle; nil means time.Now.
+	// Tests substitute a fake so they need not sleep.
+	now func() time.Time
 
 	logged int // raw-coordinate samples logged this process
 }
@@ -162,7 +170,7 @@ func (h *Handler) HandlePacket(pkt *protocol.Packet) {
 		// is the earliest notice the daemon gets. Other machines' switches are
 		// not ours to act on.
 		if pkt.Des == h.localMachineID() || pkt.Des == protocol.IDAll {
-			h.setFocus(true)
+			h.machine().OnPeerInput()
 		}
 	case protocol.Hello, protocol.Awake, protocol.HandshakeAck:
 		// expected control packets — ignore silently
@@ -175,6 +183,49 @@ func (h *Handler) HandlePacket(pkt *protocol.Packet) {
 	}
 }
 
+// SetMachine installs the direction state machine the daemon configured
+// (Controller, capture session, edge, zone) and routes its transitions to
+// OnDirection. Without one the handler uses a bare Machine, which only ever
+// moves between DirLocal and DirRemoteHere. Call it from ReceiveLoop's
+// goroutine, or before ReceiveLoop starts.
+func (h *Handler) SetMachine(m *Machine) {
+	m.observe = h.directionChanged
+	h.dir = m
+}
+
+// Machine returns the direction state machine, creating a bare one if none
+// was installed.
+func (h *Handler) Machine() *Machine { return h.machine() }
+
+func (h *Handler) machine() *Machine {
+	if h.dir == nil {
+		h.SetMachine(&Machine{})
+	}
+	return h.dir
+}
+
+func (h *Handler) directionChanged(d Direction) {
+	if h.OnDirection != nil {
+		h.OnDirection(d)
+	}
+}
+
+// HasFocus reports whether the peer is driving this machine. Call it from
+// ReceiveLoop's goroutine.
+func (h *Handler) HasFocus() bool { return h.machine().HasFocus() }
+
+// peerLost resets the direction when the connection ends. A link that drops
+// while either machine drives the other must not leave the indicator stuck,
+// the barrier armed with no peer, or the pointer captured.
+func (h *Handler) peerLost() { h.machine().OnPeerLost() }
+
+func (h *Handler) clock() time.Time {
+	if h.now != nil {
+		return h.now()
+	}
+	return time.Now()
+}
+
 // localMachineID returns the ID this daemon announced, or 0 between
 // connections.
 func (h *Handler) localMachineID() uint32 {
@@ -184,34 +235,33 @@ func (h *Handler) localMachineID() uint32 {
 	return 0
 }
 
-// setFocus records whether this machine currently receives input, reporting
-// only transitions: the sink is a D-Bus property change, not a packet counter.
-func (h *Handler) setFocus(v bool) {
-	if h.hasFocus == v {
-		return
-	}
-	h.hasFocus = v
-	slog.Debug("input focus changed", "focus", v)
-	if h.OnFocus != nil {
-		h.OnFocus(v)
-	}
-}
-
-// focusFromInput claims focus because input arrived. Input only reaches the
-// active machine, so its arrival is proof.
+// focusFromInput moves the direction to DirRemoteHere because input arrived.
+// Input only reaches the active machine, so its arrival is proof — including
+// while we drive the peer, where it means the peer's user reached their own
+// edge and took control back.
 //
 // It is suppressed briefly after a hand-back. The peer keeps sending for a
 // moment after being asked to take control, and those stragglers would
-// otherwise flip the indicator straight back on.
-func (h *Handler) focusFromInput() {
-	if !h.lastSwitch.IsZero() && time.Since(h.lastSwitch) < switchThrottle {
-		return
+// otherwise flip the direction straight back and disarm capture.
+//
+// It reports whether the packet may be injected: never while this machine is
+// driving the peer, since the pointer is not ours to move then.
+func (h *Handler) focusFromInput() bool {
+	m := h.machine()
+	if h.lastSwitch.IsZero() || h.clock().Sub(h.lastSwitch) >= switchThrottle {
+		m.OnPeerInput()
 	}
-	h.setFocus(true)
+	if m.Dir() == DirHereRemote {
+		slog.Debug("dropping peer input while driving the peer")
+		return false
+	}
+	return true
 }
 
 func (h *Handler) handleMouse(pkt *protocol.Packet) {
-	h.focusFromInput()
+	if !h.focusFromInput() {
+		return
+	}
 	md := pkt.Mouse
 	var err error
 	switch int(md.DwFlags) {
@@ -287,10 +337,11 @@ func (h *Handler) switchBackIfAtEdge(host uint32) {
 	if peer == nil {
 		return
 	}
-	if time.Since(h.lastSwitch) < switchThrottle {
+	now := h.clock()
+	if now.Sub(h.lastSwitch) < switchThrottle {
 		return
 	}
-	h.lastSwitch = time.Now()
+	h.lastSwitch = now
 
 	x, y := h.Cursor.Position()
 	sx, sy := h.currentMapper().SwitchPoint(edge, x, y)
@@ -315,10 +366,10 @@ func (h *Handler) switchBackIfAtEdge(host uint32) {
 		return
 	}
 
-	// This machine asked to give control away, so it loses focus now. There is
-	// no packet saying so: the peer announces switches only to the machine
-	// gaining control, never to the one losing it.
-	h.setFocus(false)
+	// This machine asked to give control away, so it is its own again now.
+	// There is no packet saying so: the peer announces switches only to the
+	// machine gaining control, never to the one losing it.
+	h.machine().OnSwitchedBack()
 }
 
 // handleMatrix folds a broadcast layout slot into the machine matrix.
@@ -362,7 +413,9 @@ func (h *Handler) switchesAt(edge input.Edge) bool {
 }
 
 func (h *Handler) handleKeyboard(pkt *protocol.Packet) {
-	h.focusFromInput()
+	if !h.focusFromInput() {
+		return
+	}
 	kd := pkt.Keyboard
 	keyCode, ok := input.VKToKeyCode(kd.WVk)
 	if !ok {

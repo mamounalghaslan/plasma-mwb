@@ -198,10 +198,11 @@ func run() error {
 	handler.SetMapper(mapper)
 	handler.Cursor.Center()
 
-	// Publish input focus. The handler reports transitions only, so this is a
-	// property change per crossing, not per packet.
-	handler.OnFocus = func(v bool) {
-		a.store.Update(func(s *state.Snapshot) { s.HasFocus = v })
+	// Publish input focus. The handler reports direction transitions only, so
+	// this is a property change per crossing, not per packet. HasFocus keeps
+	// its old meaning: the peer is driving this machine.
+	handler.OnDirection = func(d network.Direction) {
+		a.store.Update(func(s *state.Snapshot) { s.HasFocus = d == network.DirRemoteHere })
 	}
 
 	// Watch for monitors appearing or disappearing while a connection is up.

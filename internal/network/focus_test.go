@@ -2,22 +2,24 @@
 package network
 
 import (
+	"reflect"
 	"testing"
-	"time"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/protocol"
 )
 
-// focusRecorder captures focus transitions in order.
-type focusRecorder struct{ got []bool }
+// focusRecorder captures direction transitions in order.
+type focusRecorder struct{ got []Direction }
 
-func (f *focusRecorder) sink(v bool) { f.got = append(f.got, v) }
+func (f *focusRecorder) sink(d Direction) { f.got = append(f.got, d) }
+
+func (f *focusRecorder) is(want ...Direction) bool { return reflect.DeepEqual(f.got, want) }
 
 func focusHarness(t *testing.T) (*Handler, *recordingPeer, *focusRecorder) {
 	t.Helper()
 	h, peer, _ := switchHarness(t)
 	rec := &focusRecorder{}
-	h.OnFocus = rec.sink
+	h.OnDirection = rec.sink
 	return h, peer, rec
 }
 
@@ -33,8 +35,8 @@ func TestFocusArrivesWithMachineSwitched(t *testing.T) {
 	h, _, rec := focusHarness(t)
 	h.HandlePacket(machineSwitched(h.localMachineID()))
 
-	if len(rec.got) != 1 || !rec.got[0] {
-		t.Fatalf("focus transitions = %v, want [true]", rec.got)
+	if !rec.is(DirRemoteHere) {
+		t.Fatalf("direction transitions = %v, want [remote-here]", rec.got)
 	}
 }
 
@@ -45,7 +47,7 @@ func TestFocusIgnoresSwitchesToOtherMachines(t *testing.T) {
 	h.HandlePacket(machineSwitched(h.localMachineID() + 1))
 
 	if len(rec.got) != 0 {
-		t.Errorf("focus transitions = %v, want none for a switch to another machine", rec.got)
+		t.Errorf("direction transitions = %v, want none for a switch to another machine", rec.got)
 	}
 }
 
@@ -55,8 +57,8 @@ func TestFocusArrivesWithInput(t *testing.T) {
 	h, _, rec := focusHarness(t)
 	enter(h, 32768, 30000)
 
-	if len(rec.got) != 1 || !rec.got[0] {
-		t.Fatalf("focus transitions = %v, want [true]", rec.got)
+	if !rec.is(DirRemoteHere) {
+		t.Fatalf("direction transitions = %v, want [remote-here]", rec.got)
 	}
 }
 
@@ -82,8 +84,8 @@ func TestFocusLeavesWhenControlIsHandedBack(t *testing.T) {
 	if len(peer.nextMachine()) == 0 {
 		t.Fatal("no switch was requested; this test cannot check focus")
 	}
-	if len(rec.got) != 2 || !rec.got[0] || rec.got[1] {
-		t.Errorf("focus transitions = %v, want [true false]", rec.got)
+	if !rec.is(DirRemoteHere, DirLocal) {
+		t.Errorf("direction transitions = %v, want [remote-here local]", rec.got)
 	}
 }
 
@@ -95,8 +97,8 @@ func TestStragglerPacketsDoNotResurrectFocus(t *testing.T) {
 	push(h, 2000, 1, 0)
 	push(h, 20, -1, 0) // stragglers arriving during the handoff
 
-	if len(rec.got) != 2 || rec.got[1] {
-		t.Errorf("focus transitions = %v, want [true false] with no flicker", rec.got)
+	if !rec.is(DirRemoteHere, DirLocal) {
+		t.Errorf("direction transitions = %v, want [remote-here local] with no flicker", rec.got)
 	}
 }
 
@@ -104,13 +106,16 @@ func TestStragglerPacketsDoNotResurrectFocus(t *testing.T) {
 // latch — coming straight back has to register.
 func TestFocusReturnsAfterTheHandoffWindow(t *testing.T) {
 	h, _, rec := focusHarness(t)
+	clk := useClock(h)
 	enter(h, 65432, 30000)
 	push(h, 2000, 1, 0)
-	time.Sleep(switchThrottle + 20*time.Millisecond)
+	clk.advance(switchThrottle - 1)
+	enter(h, 65432, 30000) // still inside the window: a straggler
+	clk.advance(1)
 	enter(h, 65432, 30000)
 
-	if len(rec.got) != 3 || !rec.got[2] {
-		t.Errorf("focus transitions = %v, want [true false true]", rec.got)
+	if !rec.is(DirRemoteHere, DirLocal, DirRemoteHere) {
+		t.Errorf("direction transitions = %v, want [remote-here local remote-here]", rec.got)
 	}
 }
 
@@ -120,14 +125,39 @@ func TestFocusReturnsAfterTheHandoffWindow(t *testing.T) {
 func TestFocusClearsOnDisconnect(t *testing.T) {
 	h, _, rec := focusHarness(t)
 	enter(h, 32768, 30000)
-	h.setFocus(false) // what ReceiveLoop does on the way out
+	h.peerLost() // what ReceiveLoop does on the way out
 
-	if len(rec.got) != 2 || rec.got[1] {
-		t.Fatalf("focus transitions = %v, want [true false]", rec.got)
+	if !rec.is(DirRemoteHere, DirLocal) {
+		t.Fatalf("direction transitions = %v, want [remote-here local]", rec.got)
 	}
 
 	enter(h, 32768, 30000) // next connection
-	if len(rec.got) != 3 || !rec.got[2] {
-		t.Errorf("focus transitions = %v, want a fresh [.. true] after reconnect", rec.got)
+	if !rec.is(DirRemoteHere, DirLocal, DirRemoteHere) {
+		t.Errorf("direction transitions = %v, want a fresh [.. remote-here] after reconnect", rec.got)
+	}
+}
+
+// TestHandlerOnDirectionReplacesOnFocus: the handler publishes the three-way
+// direction where it used to publish a focus flag, and HasFocus keeps the
+// flag's meaning for existing consumers.
+func TestHandlerOnDirectionReplacesOnFocus(t *testing.T) {
+	h, peer, rec := focusHarness(t)
+	if h.HasFocus() {
+		t.Fatal("HasFocus before any input")
+	}
+
+	enter(h, 65432, 30000)
+	if !rec.is(DirRemoteHere) || !h.HasFocus() {
+		t.Fatalf("after a Mouse packet: transitions %v, HasFocus %v; want [remote-here], true",
+			rec.got, h.HasFocus())
+	}
+
+	push(h, 2000, 1, 0)
+	if len(peer.nextMachine()) == 0 {
+		t.Fatal("no switch was requested; this test cannot check the direction")
+	}
+	if !rec.is(DirRemoteHere, DirLocal) || h.HasFocus() {
+		t.Errorf("after NextMachine: transitions %v, HasFocus %v; want [remote-here local], false",
+			rec.got, h.HasFocus())
 	}
 }
