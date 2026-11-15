@@ -4,9 +4,11 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/config"
+	"github.com/mamounalghaslan/plasma-mwb/internal/network"
 	"github.com/mamounalghaslan/plasma-mwb/internal/state"
 )
 
@@ -23,7 +25,7 @@ func TestDisconnectClearsErrorState(t *testing.T) {
 		s.Phase = state.Connected
 		s.RemoteName = "DESKTOP-OLD"
 		s.ConnectedSince = 12345
-		s.HasFocus = true
+		s.Direction = state.DirectionRemoteHere
 		s.LastError = "some stale error"
 	})
 
@@ -44,8 +46,8 @@ func TestDisconnectClearsErrorState(t *testing.T) {
 	if snap.ConnectedSince != 0 {
 		t.Errorf("ConnectedSince = %d, want 0", snap.ConnectedSince)
 	}
-	if snap.HasFocus {
-		t.Errorf("HasFocus = true, want false")
+	if snap.Direction != state.DirectionLocal {
+		t.Errorf("Direction = %q, want %q", snap.Direction, state.DirectionLocal)
 	}
 }
 
@@ -407,5 +409,91 @@ func TestNewAppStartsEnabledByDefault(t *testing.T) {
 	a := newApp("", &config.Config{Host: "10.0.0.5"}, state.NewStore())
 	if _, enabled, _ := a.snapshot(); !enabled {
 		t.Error("app is disabled on start with no autoconnect setting")
+	}
+}
+
+// The published direction names are state's constants, and the network
+// package's String() is what they must keep matching: the applet switches on
+// these exact strings.
+func TestDirectionStateMatchesNetwork(t *testing.T) {
+	for _, d := range []network.Direction{network.DirLocal, network.DirRemoteHere, network.DirHereRemote} {
+		if got := directionState(d); got != d.String() {
+			t.Errorf("directionState(%v) = %q, want %q", d, got, d.String())
+		}
+	}
+	if directionState(network.DirRemoteHere) != state.DirectionRemoteHere ||
+		directionState(network.DirHereRemote) != state.DirectionHereRemote ||
+		directionState(network.DirLocal) != state.DirectionLocal {
+		t.Error("directionState does not match the state package constants")
+	}
+}
+
+// The applet's checkbox must show the saved choice from the first property
+// read, before anyone has toggled anything.
+func TestNewAppPublishesControlWindowsFromConfig(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		store := state.NewStore()
+		newApp("", &config.Config{Host: "h", ControlWindows: on}, store)
+		if got := store.Get().ControlWindows; got != on {
+			t.Errorf("config control_windows = %v: snapshot has %v", on, got)
+		}
+	}
+}
+
+// In --fake mode SetControlWindows flips the published property so the applet
+// can be developed, and touches nothing else: no config file, no capture
+// runner (there is none).
+func TestSetControlWindowsInFakeModeOnlyFlipsTheSnapshot(t *testing.T) {
+	store := state.NewStore()
+	a := newApp("", nil, store)
+	a.fake = true
+
+	if err := a.SetControlWindows(true); err != nil {
+		t.Fatalf("SetControlWindows(true) in --fake mode: %v", err)
+	}
+	if !store.Get().ControlWindows {
+		t.Error("ControlWindows not published in --fake mode")
+	}
+	if err := a.SetControlWindows(false); err != nil {
+		t.Fatalf("SetControlWindows(false) in --fake mode: %v", err)
+	}
+	if store.Get().ControlWindows {
+		t.Error("ControlWindows still set after turning it off in --fake mode")
+	}
+}
+
+// The --fake lap shows all three directions in the order the applet is
+// checked against, a reverse-control error, and a return to local.
+func TestFakeTimelineCyclesThroughTheDirections(t *testing.T) {
+	store := state.NewStore()
+	var dirs []string
+	var captureErrs []string
+	steps := fakeTimeline()
+	for lap := 0; lap < len(fakeCaptureErrors); lap++ {
+		for _, step := range steps {
+			store.Update(step)
+			snap := store.Get()
+			if len(dirs) == 0 || dirs[len(dirs)-1] != snap.Direction {
+				dirs = append(dirs, snap.Direction)
+			}
+			if strings.HasPrefix(snap.LastError, "capture:") {
+				captureErrs = append(captureErrs, snap.LastError)
+			}
+		}
+	}
+	first := []string{"local", "remote-here", "local", "here-remote", "local"}
+	for i, want := range first {
+		if i >= len(dirs) || dirs[i] != want {
+			t.Fatalf("directions = %v, want a lap starting %v", dirs, first)
+		}
+	}
+	if len(captureErrs) != len(fakeCaptureErrors) {
+		t.Errorf("saw %d capture errors over %d laps, want one per lap: %v",
+			len(captureErrs), len(fakeCaptureErrors), captureErrs)
+	}
+	for i, e := range captureErrs {
+		if e != fakeCaptureErrors[i] {
+			t.Errorf("lap %d capture error = %q, want %q", i, e, fakeCaptureErrors[i])
+		}
 	}
 }

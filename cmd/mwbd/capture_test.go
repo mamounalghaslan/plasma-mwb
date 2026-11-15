@@ -193,7 +193,7 @@ func newHarness(t *testing.T, cfg *config.Config, sessions ...*fakeSession) *har
 		x.dirs = append(x.dirs, d)
 		x.mu.Unlock()
 		x.nudge()
-		x.store.Update(func(s *state.Snapshot) { s.HasFocus = d == network.DirRemoteHere })
+		x.store.Update(func(s *state.Snapshot) { s.Direction = directionState(d) })
 	}
 	snaps, cancelSub := x.store.Subscribe()
 	go func() {
@@ -809,7 +809,8 @@ func TestRunnerRebuildsAfterEIDisconnect(t *testing.T) {
 	x.waitCalls(second, "Enable", 1)
 }
 
-// SetControlWindows needs somewhere to persist; --fake mode has nowhere.
+// SetControlWindows needs somewhere to persist. (--fake mode is the exception,
+// and is covered in app_test.go.)
 func TestSetControlWindowsRefusedWithoutAConfig(t *testing.T) {
 	a := newApp(filepath.Join(t.TempDir(), "config.toml"), nil, state.NewStore())
 	if err := a.SetControlWindows(true); err == nil {
@@ -817,7 +818,7 @@ func TestSetControlWindowsRefusedWithoutAConfig(t *testing.T) {
 	}
 	b := newApp("", &config.Config{Host: "h"}, state.NewStore())
 	if err := b.SetControlWindows(true); err == nil {
-		t.Error("SetControlWindows succeeded in --fake mode")
+		t.Error("SetControlWindows succeeded with nowhere to persist")
 	}
 }
 
@@ -1072,5 +1073,26 @@ func TestRunnerRearmDrainsQueuedCaptureFirst(t *testing.T) {
 		if d == network.DirHereRemote {
 			t.Errorf("entered the peer: directions %v", x.dirs)
 		}
+	}
+}
+
+// The property the applet binds follows every toggle, not only the config at
+// startup.
+func TestSetControlWindowsPublishesToTheSnapshot(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	if !x.store.Get().ControlWindows {
+		t.Fatal("ControlWindows not published at startup")
+	}
+	if err := x.app.SetControlWindows(false); err != nil {
+		t.Fatal(err)
+	}
+	if x.store.Get().ControlWindows {
+		t.Error("ControlWindows still published after turning it off")
+	}
+	if err := x.app.SetControlWindows(true); err != nil {
+		t.Fatal(err)
+	}
+	if !x.store.Get().ControlWindows {
+		t.Error("ControlWindows not published after turning it on")
 	}
 }

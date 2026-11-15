@@ -145,6 +145,7 @@ func run() error {
 		appCfgPath = ""
 	}
 	a := newApp(appCfgPath, cfg, store)
+	a.fake = *fake
 	// Seed Configured through the same function SetConfig, SetSecurityKey and
 	// ClearSecurityKey use, so the "host and key" rule has exactly one
 	// implementation. It must run before Export, which snapshots the store to
@@ -204,11 +205,11 @@ func run() error {
 	handler.SetMachine(machine)
 
 	// Publish input focus. The handler reports direction transitions only, so
-	// this is a property change per crossing, not per packet. HasFocus keeps
-	// its old meaning: the peer is driving this machine. This is the only
-	// direction sink: Machine.OnChange stays nil so nothing is published twice.
+	// this is a property change per crossing, not per packet. The D-Bus
+	// HasFocus property is derived from Direction. This is the only direction
+	// sink: Machine.OnChange stays nil so nothing is published twice.
 	handler.OnDirection = func(d network.Direction) {
-		a.store.Update(func(s *state.Snapshot) { s.HasFocus = d == network.DirRemoteHere })
+		a.store.Update(func(s *state.Snapshot) { s.Direction = directionState(d) })
 	}
 
 	// Reverse control (control_windows): the runner opens a capture session
@@ -444,7 +445,7 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 			// takes that early return without having cleared it itself, which
 			// would leave the applet showing "input is here" while the daemon
 			// is redialling.
-			s.HasFocus = false
+			s.Direction = state.DirectionLocal
 			if selfClosed || s.Phase == state.Disconnected {
 				// Disconnect() or SetConfig() tore the link down. The read
 				// error that caused is ours, not the peer's — don't surface
@@ -455,7 +456,6 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 			s.LastError = msg
 			s.RemoteName = ""
 			s.ConnectedSince = 0
-			s.HasFocus = false
 		})
 
 		if !a.sleep(ctx, backoff.Next()) {

@@ -49,3 +49,45 @@ func TestCancelStopsDelivery(t *testing.T) {
 		t.Fatal("channel must be closed after cancel")
 	}
 }
+
+// Direction is its own field: a crossing changes nothing else in the
+// snapshot, and subscribers must still hear about it.
+func TestUpdateEmitsOnDirectionChange(t *testing.T) {
+	s := NewStore()
+	ch, cancel := s.Subscribe()
+	defer cancel()
+
+	s.Update(func(snap *Snapshot) { snap.Direction = DirectionHereRemote })
+
+	select {
+	case got := <-ch:
+		if got.Direction != DirectionHereRemote {
+			t.Errorf("Direction = %q, want %q", got.Direction, DirectionHereRemote)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no notification when only Direction changed")
+	}
+}
+
+func TestUpdateEmitsOnControlWindowsChange(t *testing.T) {
+	s := NewStore()
+	ch, cancel := s.Subscribe()
+	defer cancel()
+
+	s.Update(func(snap *Snapshot) { snap.ControlWindows = true })
+
+	select {
+	case got := <-ch:
+		if !got.ControlWindows {
+			t.Error("ControlWindows not set in the delivered snapshot")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no notification when only ControlWindows changed")
+	}
+}
+
+func TestNewStoreStartsLocal(t *testing.T) {
+	if got := NewStore().Get().Direction; got != DirectionLocal {
+		t.Errorf("initial Direction = %q, want %q", got, DirectionLocal)
+	}
+}

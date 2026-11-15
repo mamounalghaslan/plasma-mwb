@@ -44,6 +44,10 @@ type app struct {
 	// run() has built it. Guarded by mu: D-Bus calls can arrive first.
 	capture *captureRunner
 
+	// fake is set before the service is exported and never changes: in --fake
+	// mode there is no config file and no capture runner.
+	fake bool
+
 	// cfgPath is immutable after newApp, so it is read without a.mu. An empty
 	// path means "do not persist" (--fake mode).
 	cfgPath string
@@ -60,6 +64,10 @@ type app struct {
 }
 
 func newApp(cfgPath string, cfg *config.Config, store *state.Store) *app {
+	// The applet's checkbox reads this property before anything has toggled
+	// it, so it must start out as the saved choice.
+	on := cfg != nil && cfg.ControlWindows
+	store.Update(func(s *state.Snapshot) { s.ControlWindows = on })
 	return &app{
 		cfgPath: cfgPath,
 		cfg:     cfg,
@@ -273,7 +281,7 @@ func (a *app) Disconnect() error {
 		s.Phase = state.Disconnected
 		s.RemoteName = ""
 		s.ConnectedSince = 0
-		s.HasFocus = false
+		s.Direction = state.DirectionLocal
 		s.LastError = ""
 	})
 	a.wake()
@@ -408,6 +416,17 @@ func (a *app) persist() error {
 	return config.Save(a.cfgPath, &cfg)
 }
 
+// directionState is the published name of a direction.
+func directionState(d network.Direction) string {
+	switch d {
+	case network.DirRemoteHere:
+		return state.DirectionRemoteHere
+	case network.DirHereRemote:
+		return state.DirectionHereRemote
+	}
+	return state.DirectionLocal
+}
+
 // setCapture installs the reverse-control runner.
 func (a *app) setCapture(r *captureRunner) {
 	a.mu.Lock()
@@ -448,7 +467,14 @@ func (a *app) saveCaptureToken(token string) error {
 // Off returns once the capture session is closed; on starts one if a peer is
 // connected. Setting it on while it already is retries a session that failed
 // or whose permission was refused.
+//
+// In --fake mode only the published property flips, so the applet can be
+// developed: nothing is written and no session is started.
 func (a *app) SetControlWindows(on bool) error {
+	if a.fake {
+		a.store.Update(func(s *state.Snapshot) { s.ControlWindows = on })
+		return nil
+	}
 	if a.cfgPath == "" {
 		return fmt.Errorf("no config path: SetControlWindows is disabled in --fake mode")
 	}
@@ -461,5 +487,6 @@ func (a *app) SetControlWindows(on bool) error {
 	a.mu.Unlock()
 
 	a.captureRunner().setEnabled(on)
+	a.store.Update(func(s *state.Snapshot) { s.ControlWindows = on })
 	return a.persist()
 }
