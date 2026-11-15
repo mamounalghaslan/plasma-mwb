@@ -542,6 +542,11 @@ func (s *session) reader() {
 		select {
 		case sig, ok := <-s.sigIn:
 			if !ok {
+				// godbus closes the channel when the connection ends. Nothing
+				// more can arrive, so the session is over: close Signals
+				// rather than leave the consumer waiting forever. shutdown
+				// waits for this goroutine, so it cannot run on it.
+				go func() { _ = s.shutdown(false) }()
 				return
 			}
 			s.route(sig)
@@ -577,9 +582,13 @@ func (s *session) route(sig *dbus.Signal) {
 	case ifaceCapture + ".Activated":
 		opts := options(sig)
 		act, bar := u32(opts, "activation_id"), u32(opts, "barrier_id")
-		s.mu.Lock()
-		bar, act = correctBarrier(s.barriers, bar, act)
-		s.mu.Unlock()
+		if _, has := opts["barrier_id"]; has {
+			s.mu.Lock()
+			bar, act = correctBarrier(s.barriers, bar, act)
+			s.mu.Unlock()
+		}
+		// With no barrier_id the capture was not triggered by a barrier, so
+		// there is nothing to correct and BarrierID stays 0.
 		x, y := pair(opts, "cursor_position")
 		s.push(Signal{Kind: Activated, ActivationID: act, BarrierID: bar, X: x, Y: y})
 	case ifaceCapture + ".Deactivated":
@@ -665,21 +674,24 @@ func (s *session) pump() {
 	}
 }
 
-// correctBarrier repairs the ids of an Activated signal using the barriers we
-// placed.
+// correctBarrier repairs the ids of an Activated signal that carried a
+// barrier_id, using the barriers we placed.
 //
 // KWin 6.7.0 sent the two ids swapped, and the spec lets a compositor report
 // barrier 0 when it cannot tell which barrier fired. So: trust barrier when it
-// is one of ours; else if activation is one of ours, the ids were swapped;
-// else, if we only ever placed one barrier, it must be that one. The swap
-// heuristic misfires only if an activation id happens to equal one of our
-// barrier ids while the reported barrier is a stale one, which needs a stale
-// barrier to fire after SetBarriers replaced it.
+// is one of ours; else if barrier is non-zero and activation is one of ours,
+// the ids were swapped (a swapped slot holds a real activation id, never 0;
+// treating 0 as swapped would hand the compositor a wrong activation id
+// whenever it happens to equal one of our small barrier ids); else, if we
+// only ever placed one barrier, it must be that one. The swap heuristic still
+// misfires if an activation id equals one of our barrier ids while the
+// reported barrier is a stale one, which needs a stale barrier to fire after
+// SetBarriers replaced it.
 func correctBarrier(ours map[uint32]struct{}, barrier, activation uint32) (uint32, uint32) {
 	if _, ok := ours[barrier]; ok {
 		return barrier, activation
 	}
-	if _, ok := ours[activation]; ok {
+	if _, ok := ours[activation]; ok && barrier != 0 {
 		return activation, barrier
 	}
 	if len(ours) == 1 {

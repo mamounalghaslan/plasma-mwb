@@ -298,6 +298,23 @@ func TestActivatedIDsFollowOurBarriers(t *testing.T) {
 	}
 }
 
+func TestActivatedWithoutBarrierIDIsNotCorrected(t *testing.T) {
+	r := newRig(t, 2)
+	s := r.open(t, Options{})
+	if _, err := s.SetBarriers(ctxT(t), 1, Barrier{ID: 4, X1: 1, Y1: 0, X2: 1, Y2: 9}); err != nil {
+		t.Fatal(err)
+	}
+
+	// No barrier_id: not triggered by a barrier. The activation id, which here
+	// equals our barrier id, must pass through and BarrierID stay 0.
+	r.f.emit(t, r.f.sessionHandle(), "Activated", map[string]dbus.Variant{
+		"activation_id": dbus.MakeVariant(uint32(4)),
+	})
+	if got, want := recv(t, s), (Signal{Kind: Activated, ActivationID: 4}); got != want {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
 func TestCorrectBarrier(t *testing.T) {
 	one := map[uint32]struct{}{4: {}}
 	two := map[uint32]struct{}{4: {}, 5: {}}
@@ -312,6 +329,10 @@ func TestCorrectBarrier(t *testing.T) {
 		{"unknown barrier, one ours", one, 0, 9, 4, 9},
 		{"unknown barrier, several ours", two, 0, 9, 0, 9},
 		{"nothing placed", nil, 3, 9, 3, 9},
+		// Barrier 0 means "could not tell" and is legal without any swap; an
+		// activation id that equals our barrier id must stay the activation.
+		{"undetermined barrier, activation equals our id", two, 0, 4, 0, 4},
+		{"undetermined barrier, activation equals our only id", one, 0, 4, 4, 4},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -640,5 +661,26 @@ func TestPrivateBusCannotActivateServices(t *testing.T) {
 	var derr dbus.Error
 	if !errors.As(err, &derr) || derr.Name != "org.freedesktop.DBus.Error.ServiceUnknown" {
 		t.Fatalf("call to an unowned name = %v, want ServiceUnknown", err)
+	}
+}
+
+func TestBusLossClosesSignals(t *testing.T) {
+	r := newRig(t, 2)
+	s := r.open(t, Options{})
+
+	if err := r.client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	requireClosed(t, s)
+
+	ctx := ctxT(t)
+	if err := s.Enable(ctx); err == nil {
+		t.Error("Enable succeeded after the bus connection was lost")
+	}
+	if _, _, err := s.Zones(ctx); err == nil {
+		t.Error("Zones succeeded after the bus connection was lost")
+	}
+	if err := s.Close(); err != nil {
+		t.Errorf("Close after bus loss: %v", err)
 	}
 }
