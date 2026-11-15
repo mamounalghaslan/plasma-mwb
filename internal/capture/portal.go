@@ -149,9 +149,15 @@ func (s *session) create(ctx context.Context, restoreToken string) error {
 	err := s.bus.Object(portalName, portalPath).CallWithContext(ctx,
 		"org.freedesktop.DBus.Properties.Get", 0, ifaceCapture, "version").Store(&v)
 	if err != nil {
-		return fmt.Errorf("capture: InputCapture portal unavailable: %w", err)
+		if portalMissing(err) {
+			return fmt.Errorf("%w: %w", ErrPortalUnavailable, err)
+		}
+		return fmt.Errorf("capture: read the InputCapture portal version: %w", err)
 	}
 	version, _ = v.Value().(uint32)
+	if version == 0 {
+		return fmt.Errorf("%w: it reports version %v", ErrPortalUnavailable, v.Value())
+	}
 
 	if version < 2 {
 		return s.createV1(ctx)
@@ -186,6 +192,32 @@ func (s *session) create(ctx context.Context, restoreToken string) error {
 		s.restoreToken = t
 	}
 	return nil
+}
+
+// portalMissing reports whether err, from reading the InputCapture version,
+// means there is no InputCapture portal to talk to, as opposed to one that
+// failed. Nobody owns the portal name; or the portal has no InputCapture
+// interface, which GDBus (xdg-desktop-portal) reports as InvalidArgs "No such
+// interface" and other implementations as an unknown interface, object or
+// property.
+func portalMissing(err error) bool {
+	var derr dbus.Error
+	if !errors.As(err, &derr) {
+		return false
+	}
+	switch derr.Name {
+	case "org.freedesktop.DBus.Error.ServiceUnknown",
+		"org.freedesktop.DBus.Error.NameHasNoOwner",
+		"org.freedesktop.DBus.Error.UnknownObject",
+		"org.freedesktop.DBus.Error.UnknownInterface",
+		"org.freedesktop.DBus.Error.UnknownMethod",
+		"org.freedesktop.DBus.Error.UnknownProperty",
+		"org.freedesktop.DBus.Error.InvalidArgs",
+		"org.freedesktop.DBus.Properties.Error.InterfaceNotFound",
+		"org.freedesktop.DBus.Properties.Error.PropertyNotFound":
+		return true
+	}
+	return false
 }
 
 // createV1 is the version 1 flow: one Request-pattern call that returns an

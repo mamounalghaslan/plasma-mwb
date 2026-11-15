@@ -124,5 +124,11 @@ var ErrConsentDenied = errors.New("capture: consent denied")
 // ErrNoOuterEdge means the requested edge cannot carry a barrier unambiguously.
 var ErrNoOuterEdge = errors.New("capture: edge is shared with another output")
 
+// ErrPortalUnavailable means the desktop offers no usable InputCapture portal:
+// no portal service at all, one without the InputCapture interface (X11
+// sessions, Plasma before 6.1, other desktops), or one reporting version 0.
+// Other failures of the version query, a timeout say, are not this.
+var ErrPortalUnavailable = errors.New("capture: input capture portal not available")
+
 // ErrClosed is returned by calls on a session that has been closed.
 var ErrClosed = errors.New("capture: session closed")

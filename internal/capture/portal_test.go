@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
+	"github.com/godbus/dbus/v5/prop"
 )
 
 func recv(t *testing.T, s Session) Signal {
@@ -634,11 +635,60 @@ func TestCancelledRequestTellsPortalToClose(t *testing.T) {
 	}
 }
 
+// A bus with nobody owning the portal name is what a desktop without
+// xdg-desktop-portal looks like: ServiceUnknown.
 func TestOpenFailsWithoutPortal(t *testing.T) {
 	addr := startBus(t)
 	c := dial(t, addr)
-	if _, err := Open(ctxT(t), c, Options{}); err == nil {
-		t.Fatal("Open succeeded on a bus with no portal")
+	_, err := Open(ctxT(t), c, Options{})
+	if !errors.Is(err, ErrPortalUnavailable) {
+		t.Fatalf("Open on a bus with no portal = %v, want ErrPortalUnavailable", err)
+	}
+}
+
+// A portal that does not offer InputCapture at all (X11, older Plasma,
+// another desktop) answers the version query with "no such interface".
+func TestOpenWithoutInputCaptureInterfaceIsUnavailable(t *testing.T) {
+	addr := startBus(t)
+	conn := dial(t, addr)
+	if _, err := prop.Export(conn, portalPath, map[string]map[string]*prop.Prop{
+		"org.freedesktop.portal.Settings": {"version": {Value: uint32(2), Emit: prop.EmitFalse}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if reply, err := conn.RequestName(portalName, dbus.NameFlagDoNotQueue); err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatalf("own %s: %v, %v", portalName, reply, err)
+	}
+
+	_, err := Open(ctxT(t), dial(t, addr), Options{})
+	if !errors.Is(err, ErrPortalUnavailable) {
+		t.Fatalf("Open without the InputCapture interface = %v, want ErrPortalUnavailable", err)
+	}
+}
+
+func TestOpenVersionZeroIsUnavailable(t *testing.T) {
+	r := newRig(t, 0)
+	_, err := Open(ctxT(t), r.client, Options{})
+	if !errors.Is(err, ErrPortalUnavailable) {
+		t.Fatalf("Open on a version 0 portal = %v, want ErrPortalUnavailable", err)
+	}
+	if calls := r.f.callOrder(); len(calls) != 0 {
+		t.Errorf("calls = %v, want none on a version 0 portal", calls)
+	}
+}
+
+// A portal that is there but fails for another reason is not "missing":
+// the daemon must not tell the user to upgrade Plasma for a timeout.
+func TestOpenOtherFailuresAreNotUnavailable(t *testing.T) {
+	r := newRig(t, 2)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := Open(ctx, r.client, Options{})
+	if err == nil {
+		t.Fatal("Open succeeded with a cancelled context")
+	}
+	if errors.Is(err, ErrPortalUnavailable) {
+		t.Errorf("a cancelled Open reads as a missing portal: %v", err)
 	}
 }
 
