@@ -102,8 +102,13 @@ func (a *app) shutdown() {
 // closeOnCancel runs shutdown when the root context ends. Without it, a
 // ReceiveLoop blocked on a read never notices cancellation, and systemctl
 // --user stop hangs until systemd SIGKILLs the process.
+//
+// Reverse control is torn down first, while the connection is still live:
+// if this machine was driving the peer, the key-ups and HideMouse that hand
+// it back must go out before the ByeBye and the close.
 func (a *app) closeOnCancel(ctx context.Context) {
 	<-ctx.Done()
+	a.captureRunner().shutdown()
 	a.shutdown()
 }
 

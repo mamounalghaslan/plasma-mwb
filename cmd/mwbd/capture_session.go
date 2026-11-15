@@ -58,7 +58,8 @@ func (r *captureRunner) runSession(ctx context.Context, cs *captureSession, p ca
 		return
 	}
 
-	for retries := 0; ; retries++ {
+	retries := 0
+	for {
 		a, err := r.open(ctx)
 		if err != nil {
 			return // reported by open
@@ -71,6 +72,7 @@ func (r *captureRunner) runSession(ctx context.Context, cs *captureSession, p ca
 			return
 		}
 		r.clearReport()
+		retries = 0 // a working arm starts the rebuild back-off over
 		slog.Info("reverse control armed", "edge", a.edge, "zone", a.zone, "peer", p.remote)
 
 		r.pump(ctx, a, p, set.edge)
@@ -82,6 +84,7 @@ func (r *captureRunner) runSession(ctx context.Context, cs *captureSession, p ca
 		// pump returns with ctx alive only when the session died: the ei
 		// connection or the portal session is gone. The peer still is.
 		d := retryDelay(retries)
+		retries++
 		slog.Info("capture session ended; building a new one", "in", d)
 		select {
 		case <-ctx.Done():
@@ -306,7 +309,9 @@ func (r *captureRunner) pump(ctx context.Context, a *armedSession, p capturePeer
 			}
 			switch sig.Kind {
 			case capture.ZonesChanged:
-				r.rearm(ctx, a, p, override, "zones changed")
+				if r.rearm(ctx, a, p, override, "zones changed") {
+					retries = 0
+				}
 				reenable = nil // the re-arm enabled it; a second Enable would be redundant
 			case capture.Disabled:
 				idle := false
@@ -350,12 +355,16 @@ func (r *captureRunner) pump(ctx context.Context, a *armedSession, p capturePeer
 				continue
 			}
 			if e := r.edgeTowards(p); e != input.EdgeNone && e != a.edge {
-				r.rearm(ctx, a, p, override, "the peer moved to the "+e.String())
+				if r.rearm(ctx, a, p, override, "the peer moved to the "+e.String()) {
+					retries = 0
+				}
 				reenable = nil
 			}
 
 		case <-r.remap:
-			r.rearm(ctx, a, p, override, "display layout changed")
+			if r.rearm(ctx, a, p, override, "display layout changed") {
+				retries = 0
+			}
 			reenable = nil
 		}
 	}
@@ -378,7 +387,7 @@ func deliver(m *network.Machine, sig capture.Signal) {
 // to Local first if we are driving the peer, disarm, place the barrier
 // again, rebuild the zone and mapper, and enable. A failure is reported and
 // the session stays open, disarmed: the next change tries again.
-func (r *captureRunner) rearm(ctx context.Context, a *armedSession, p capturePeer, override, why string) {
+func (r *captureRunner) rearm(ctx context.Context, a *armedSession, p capturePeer, override, why string) bool {
 	slog.Info("re-arming reverse control", "why", why)
 	r.h.Do(func() {
 		// RemoteHere is already disarmed and must stay so; anything else
@@ -398,7 +407,7 @@ func (r *captureRunner) rearm(ctx context.Context, a *armedSession, p capturePee
 		if ctx.Err() == nil {
 			r.report(err.Error())
 		}
-		return
+		return false
 	}
 	r.h.Do(func() {
 		a.edge, a.zone = edge, zone
@@ -407,9 +416,10 @@ func (r *captureRunner) rearm(ctx context.Context, a *armedSession, p capturePee
 	})
 	if err := r.enableIfLocal(a); err != nil {
 		r.report(captureFailure("enable the barrier", err))
-		return
+		return false
 	}
 	r.clearReport()
+	return true
 }
 
 // teardown ends a session. Inside one Do it first feeds the Machine whatever

@@ -17,7 +17,9 @@
 //	           ZonesChanged / display change / layout change -> re-arm;
 //	           Disabled while idle -> Enable again after a back-off;
 //	           ei or portal gone -> tear down, rebuild after a back-off
-//	disconnected / shutdown      -> stop: drain queued signals and events into
+//	shutdown (root ctx)          -> stop as below while the connection is still
+//	                                up, then ByeBye, then close the socket
+//	disconnected                 -> stop: drain queued signals and events into
 //	                                the Machine, OnPeerLost, detach, Close
 //	SetControlWindows(false)     -> stop: drain, SetCaptureEnabled(false),
 //	                                detach, Close
@@ -59,9 +61,15 @@ const (
 	// session context can never skip the Release that puts the pointer back.
 	captureCallTimeout = 5 * time.Second
 	// captureRetryBase and captureRetryMax shape the back-off for re-enabling
-	// a session the portal disabled and for rebuilding a dead one.
+	// a session the portal disabled and for rebuilding a dead one. Both start
+	// over after a successful arm.
 	captureRetryBase = time.Second
 	captureRetryMax  = 30 * time.Second
+	// captureShutdownWait bounds how long shutdown waits for the capture
+	// teardown before it says ByeBye and closes the socket anyway. The
+	// teardown needs the handler's lock, and a ReceiveLoop stuck in a send
+	// holds it until the socket is closed.
+	captureShutdownWait = 3 * time.Second
 
 	captureDeniedMsg = "capture: permission denied in the portal dialog"
 )
@@ -207,6 +215,7 @@ type captureRunner struct {
 	mu      sync.Mutex
 	enabled bool
 	denied  bool // consent refused; no Open until the toggle is set again
+	closed  bool // the daemon is shutting down; no new sessions
 	peer    *capturePeer
 	cur     *captureSession
 
@@ -260,7 +269,7 @@ func (r *captureRunner) connected(p capturePeer) {
 	r.stopLocked(stopPeerLost) // a leftover would be a bug; never run two
 	r.mu.Lock()
 	r.peer = &p
-	run := r.enabled && !r.denied
+	run := r.enabled && !r.denied && !r.closed
 	r.mu.Unlock()
 	if run {
 		r.startLocked(p)
@@ -279,6 +288,35 @@ func (r *captureRunner) disconnected() {
 	r.peer = nil
 	r.mu.Unlock()
 	r.stopLocked(stopPeerLost)
+}
+
+// shutdown tears the capture down while the connection is still up, so the
+// Machine's last packets — key-ups for anything held, HideMouse — reach the
+// peer before the daemon says ByeBye and closes the socket. Keys released on
+// a closed socket stay stuck on Windows. It waits at most
+// captureShutdownWait; the teardown carries on in the background after that
+// and finishes once the closed socket unblocks the handler.
+func (r *captureRunner) shutdown() {
+	if r == nil {
+		return
+	}
+	done := make(chan struct{})
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		defer close(done)
+		r.opMu.Lock()
+		defer r.opMu.Unlock()
+		r.mu.Lock()
+		r.closed = true
+		r.mu.Unlock()
+		r.stopLocked(stopPeerLost)
+	}()
+	select {
+	case <-done:
+	case <-r.deps.after(captureShutdownWait):
+		slog.Warn("capture teardown is taking too long; closing the connection anyway")
+	}
 }
 
 // setEnabled follows the control_windows toggle. Turning it off returns once
@@ -305,7 +343,10 @@ func (r *captureRunner) setEnabled(on bool) {
 			// Machine's memory of released activations.
 			r.h.Do(func() { r.m.SetCaptureEnabled(true) })
 		}
-		if p != nil && !r.runningLocked() {
+		r.mu.Lock()
+		closed := r.closed
+		r.mu.Unlock()
+		if p != nil && !closed && !r.runningLocked() {
 			r.startLocked(*p)
 		}
 		return

@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,23 +34,46 @@ const (
 	testRemoteID uint32 = 0x55
 )
 
-// fakePeer records the packets sent to the peer.
+// fakePeer records the packets sent to the peer. It is also a closable
+// connection, as app sees one, and remembers the order of sends and Close.
 type fakePeer struct {
-	mu   sync.Mutex
-	sent []protocol.Packet
-	poke func()
+	mu     sync.Mutex
+	sent   []protocol.Packet
+	trace  []string // packet types and "close", in order
+	closed bool
+	poke   func()
 }
 
 func (p *fakePeer) SendPacket(pkt *protocol.Packet) error {
 	p.mu.Lock()
 	p.sent = append(p.sent, *pkt)
+	p.trace = append(p.trace, typeName(pkt.Type))
+	closed := p.closed
+	p.mu.Unlock()
+	if p.poke != nil {
+		p.poke()
+	}
+	if closed {
+		return errors.New("use of closed network connection")
+	}
+	return nil
+}
+func (p *fakePeer) LocalMachineID() uint32 { return testLocalID }
+func (p *fakePeer) Close() error {
+	p.mu.Lock()
+	p.closed = true
+	p.trace = append(p.trace, "close")
 	p.mu.Unlock()
 	if p.poke != nil {
 		p.poke()
 	}
 	return nil
 }
-func (p *fakePeer) LocalMachineID() uint32 { return testLocalID }
+func (p *fakePeer) order() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.trace...)
+}
 
 func (p *fakePeer) packets() []protocol.Packet {
 	p.mu.Lock()
@@ -117,6 +141,8 @@ type harness struct {
 	ei     *fakeEI
 	timers *fakeTimers
 	path   string
+	ctx    context.Context // the daemon's root context
+	cancel context.CancelFunc
 
 	poke chan struct{}
 
@@ -207,6 +233,7 @@ func newHarness(t *testing.T, cfg *config.Config, sessions ...*fakeSession) *har
 		edgeWait: 5 * time.Second,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	x.ctx, x.cancel = ctx, cancel
 	x.r = newCaptureRunner(ctx, x.h, x.m, x.store, deps, x.app.captureSettings, x.app.saveCaptureToken, cfg.ControlWindows)
 	x.h.OnMatrix = x.r.matrixChanged
 	x.app.setCapture(x.r)
@@ -598,8 +625,15 @@ func (c *recordingConn) events() []string {
 }
 
 func typeName(t protocol.PackageType) string {
-	if t == protocol.ByeBye {
+	switch t {
+	case protocol.ByeBye:
 		return "ByeBye"
+	case protocol.HideMouse:
+		return "HideMouse"
+	case protocol.Keyboard:
+		return "Keyboard"
+	case protocol.Mouse:
+		return "Mouse"
 	}
 	return fmt.Sprintf("type%d", t)
 }
@@ -783,5 +817,103 @@ func TestSetControlWindowsRefusedWithoutAConfig(t *testing.T) {
 	b := newApp("", &config.Config{Host: "h"}, state.NewStore())
 	if err := b.SetControlWindows(true); err == nil {
 		t.Error("SetControlWindows succeeded in --fake mode")
+	}
+}
+
+// Shutdown while driving the peer: the capture is torn down first, on the
+// live connection, so the peer gets the key-ups and HideMouse; only then the
+// ByeBye and the close. Keys released on a closed socket would stay stuck on
+// Windows.
+func TestShutdownTearsDownCaptureBeforeByeBye(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	s := x.current()
+	if !x.app.adopt(x.peer, 0) {
+		t.Fatal("adopt refused the connection")
+	}
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+	x.activate(s, 5, 540)
+	x.ei.events <- ei.Event{Kind: ei.Key, Key: 42, Pressed: true} // KEY_LEFTSHIFT held
+	x.waitUntil("the key to reach the peer", func() bool { return count(x.peer.order(), "Keyboard") == 1 })
+
+	// Hold the handler's lock while shutdown starts, so the capture teardown
+	// (which needs it) cannot run yet. Shutdown must wait for it — visible as
+	// the bounded wait's timer — rather than say ByeBye and close meanwhile.
+	x.h.Do(func() {
+		go x.app.closeOnCancel(x.ctx)
+		x.cancel()
+		x.waitUntil("shutdown to wait for the capture teardown, or to close", func() bool {
+			return x.timers.count() == 1 || has(x.peer.order(), "close")
+		})
+		if o := x.peer.order(); has(o, "ByeBye") || has(o, "close") {
+			t.Errorf("ByeBye/close before the capture teardown: %v", o)
+		}
+	})
+	x.waitUntil("the connection to close", func() bool { return has(x.peer.order(), "close") })
+
+	got := x.peer.order()
+	inOrder(t, got, "Keyboard", "Keyboard", "HideMouse", "ByeBye", "close")
+	if got[len(got)-1] != "close" {
+		t.Errorf("sent after close: %v", got)
+	}
+	if count(got, "ByeBye") != 1 {
+		t.Errorf("ByeBye sent %d times: %v", count(got, "ByeBye"), got)
+	}
+	if !has(s.log(), "Release(5, 1918, ") {
+		t.Errorf("pointer not released on shutdown: %v", s.log())
+	}
+	// The connect loop's own teardown afterwards must not send anything more.
+	x.r.disconnected()
+	if after := x.peer.order(); len(after) != len(got) {
+		t.Errorf("sent after close: %v", after[len(got):])
+	}
+}
+
+// A successful arm starts the rebuild back-off over: a session that worked
+// and then died is rebuilt after the first delay again, not a grown one.
+func TestRunnerRebuildBackoffResetsAfterArm(t *testing.T) {
+	s1, s2, s3 := newFakeSession(hdLeft), newFakeSession(hdLeft), newFakeSession(hdLeft)
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"}, s1, s2, s3)
+	x.connect()
+	x.waitCalls(s1, "Enable", 1)
+
+	x.ei.events <- ei.Event{Kind: ei.Disconnected}
+	x.waitUntil("the first rebuild timer", func() bool { return x.timers.count() == 1 })
+	x.timers.fire(0)
+	x.waitCalls(s2, "Enable", 1)
+
+	x.ei.events <- ei.Event{Kind: ei.Disconnected}
+	x.waitUntil("the second rebuild timer", func() bool { return x.timers.count() == 2 })
+	if d0, d1 := x.timers.durs[0], x.timers.durs[1]; d0 != captureRetryBase || d1 != captureRetryBase {
+		t.Errorf("rebuild delays = %v, %v; want %v both times (reset by the arm in between)", d0, d1, captureRetryBase)
+	}
+}
+
+// The re-Enable back-off after Disabled grows while the portal keeps
+// disabling, and starts over after a successful re-arm.
+func TestRunnerReenableBackoffResetsAfterRearm(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"})
+	s := x.current()
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+
+	s.signals <- capture.Signal{Kind: capture.Disabled}
+	x.waitUntil("retry timer 1", func() bool { return x.timers.count() == 1 })
+	x.timers.fire(0)
+	x.waitCalls(s, "Enable", 2)
+
+	s.signals <- capture.Signal{Kind: capture.Disabled}
+	x.waitUntil("retry timer 2", func() bool { return x.timers.count() == 2 })
+	s.signals <- capture.Signal{Kind: capture.ZonesChanged}
+	x.waitCalls(s, "Enable", 3)
+
+	s.signals <- capture.Signal{Kind: capture.Disabled}
+	x.waitUntil("retry timer 3", func() bool { return x.timers.count() == 3 })
+	x.timers.mu.Lock()
+	durs := append([]time.Duration(nil), x.timers.durs...)
+	x.timers.mu.Unlock()
+	want := []time.Duration{captureRetryBase, 2 * captureRetryBase, captureRetryBase}
+	if fmt.Sprint(durs) != fmt.Sprint(want) {
+		t.Errorf("re-enable delays = %v, want %v", durs, want)
 	}
 }
