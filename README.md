@@ -257,7 +257,9 @@ monitors. Set `control_edge` (`left`, `right`, `top` or `bottom`) in
 
 **"input capture portal not available".** The desktop has no InputCapture
 portal: it needs Plasma 6.1 or newer on Wayland. Windows can still drive this
-machine.
+machine. If it shows up after controlling Windows was working, the portal has
+stopped; the daemon keeps trying (every 30 seconds at the slowest) and clears the message once
+the portal is back.
 
 **"the input capture session ended".** The portal or the compositor went away
 under the daemon. It hands the pointer back and keeps trying to open a new

@@ -117,6 +117,12 @@ func (f *fakeTimers) after(d time.Duration) <-chan time.Time {
 	return ch
 }
 
+func (f *fakeTimers) durations() []time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]time.Duration(nil), f.durs...)
+}
+
 func (f *fakeTimers) count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -153,6 +159,9 @@ type harness struct {
 	peer   *fakePeer
 	ei     *fakeEI
 	timers *fakeTimers
+	// stable gets the session stability timers (testStableWait), so they do
+	// not shift the indices of the other timers.
+	stable *fakeTimers
 	path   string
 	ctx    context.Context // the daemon's root context
 	cancel context.CancelFunc
@@ -169,6 +178,10 @@ type harness struct {
 }
 
 var hdLeft = capture.Zone{W: 1920, H: 1080}
+
+// testStableWait is the harness's session stability window: a duration no
+// other wait uses, so the fake clock can tell its timers apart.
+const testStableWait = 10*time.Second + 7*time.Millisecond
 
 func newHarness(t *testing.T, cfg *config.Config, sessions ...*fakeSession) *harness {
 	t.Helper()
@@ -191,6 +204,7 @@ func newHarness(t *testing.T, cfg *config.Config, sessions ...*fakeSession) *har
 		store:    state.NewStore(),
 		ei:       newFakeEI(),
 		timers:   &fakeTimers{},
+		stable:   &fakeTimers{},
 		path:     filepath.Join(t.TempDir(), "config.toml"),
 		poke:     make(chan struct{}, 1),
 		sessions: sessions,
@@ -200,6 +214,7 @@ func newHarness(t *testing.T, cfg *config.Config, sessions ...*fakeSession) *har
 	}
 	x.peer = &fakePeer{poke: x.nudge}
 	x.timers.poke = x.nudge
+	x.stable.poke = x.nudge
 	x.h.SetMachine(x.m)
 	x.h.OnDirection = func(d network.Direction) {
 		x.mu.Lock()
@@ -243,8 +258,14 @@ func newHarness(t *testing.T, cfg *config.Config, sessions ...*fakeSession) *har
 				}, nil
 			},
 		},
-		after:    x.timers.after,
-		edgeWait: 5 * time.Second,
+		after: func(d time.Duration) <-chan time.Time {
+			if d == testStableWait {
+				return x.stable.after(d)
+			}
+			return x.timers.after(d)
+		},
+		edgeWait:   5 * time.Second,
+		stableWait: testStableWait,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	x.ctx, x.cancel = ctx, cancel
@@ -884,24 +905,109 @@ func TestShutdownTearsDownCaptureBeforeByeBye(t *testing.T) {
 	}
 }
 
-// A successful arm starts the rebuild back-off over: a session that worked
-// and then died is rebuilt after the first delay again, not a grown one.
-func TestRunnerRebuildBackoffResetsAfterArm(t *testing.T) {
-	s1, s2, s3 := newFakeSession(hdLeft), newFakeSession(hdLeft), newFakeSession(hdLeft)
-	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"}, s1, s2, s3)
+// Arming alone does not start the rebuild back-off over: a session that arms
+// and dies at once, again and again, is rebuilt ever more slowly. Without a
+// remembered token every rebuild pops the consent dialog.
+func TestRunnerRebuildBackoffGrowsWhenSessionsDieAtOnce(t *testing.T) {
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"},
+		newFakeSession(hdLeft), newFakeSession(hdLeft), newFakeSession(hdLeft), newFakeSession(hdLeft))
 	x.connect()
-	x.waitCalls(s1, "Enable", 1)
+	x.waitCalls(x.current(), "Enable", 1)
 
-	x.ei.events <- ei.Event{Kind: ei.Disconnected}
-	x.waitUntil("the first rebuild timer", func() bool { return x.timers.count() == 1 })
-	x.timers.fire(0)
-	x.waitCalls(s2, "Enable", 1)
-
-	x.ei.events <- ei.Event{Kind: ei.Disconnected}
-	x.waitUntil("the second rebuild timer", func() bool { return x.timers.count() == 2 })
-	if d0, d1 := x.timers.durs[0], x.timers.durs[1]; d0 != captureRetryBase || d1 != captureRetryBase {
-		t.Errorf("rebuild delays = %v, %v; want %v both times (reset by the arm in between)", d0, d1, captureRetryBase)
+	for i := 0; i < 3; i++ {
+		x.ei.events <- ei.Event{Kind: ei.Disconnected}
+		x.waitUntil(fmt.Sprintf("rebuild timer %d", i+1), func() bool { return x.timers.count() == i+1 })
+		x.timers.fire(i)
+		x.waitUntil(fmt.Sprintf("arm %d", i+2), func() bool { return int(x.opens.Load()) == i+2 })
+		x.waitCalls(x.current(), "Enable", 1)
 	}
+	want := []time.Duration{captureRetryBase, 2 * captureRetryBase, 4 * captureRetryBase}
+	if got := x.timerDurs(); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("rebuild delays = %v, want %v (no reset by arming alone)", got, want)
+	}
+}
+
+// A session that stays up for the stability window, or that has captured
+// the pointer, worked: the next rebuild starts the back-off over.
+func TestRunnerRebuildBackoffResetsAfterHealthySession(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		healthy func(x *harness, s *fakeSession, n int)
+	}{
+		{"survived the window", func(x *harness, _ *fakeSession, n int) {
+			x.waitUntil("the stability timer", func() bool { return x.stable.count() == n })
+			x.stable.fire(n - 1)
+		}},
+		{"captured the pointer", func(x *harness, s *fakeSession, n int) {
+			x.activate(s, uint32(n), 540)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"},
+				newFakeSession(hdLeft), newFakeSession(hdLeft), newFakeSession(hdLeft), newFakeSession(hdLeft))
+			x.connect()
+			x.waitCalls(x.current(), "Enable", 1)
+
+			// Two quick deaths grow the back-off.
+			for i := 0; i < 2; i++ {
+				x.ei.events <- ei.Event{Kind: ei.Disconnected}
+				x.waitUntil("a rebuild timer", func() bool { return x.timers.count() == i+1 })
+				x.timers.fire(i)
+				x.waitUntil("the rebuild", func() bool { return int(x.opens.Load()) == i+2 })
+				x.waitCalls(x.current(), "Enable", 1)
+			}
+			if d := x.stable.durations(); len(d) == 0 || d[0] != testStableWait {
+				t.Fatalf("stability timers = %v, want the configured window", d)
+			}
+
+			// The third session proves itself, then dies.
+			tc.healthy(x, x.current(), 3)
+			x.ei.events <- ei.Event{Kind: ei.Disconnected}
+			x.waitUntil("the third rebuild timer", func() bool { return x.timers.count() == 3 })
+			want := []time.Duration{captureRetryBase, 2 * captureRetryBase, captureRetryBase}
+			if got := x.timerDurs(); fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Errorf("rebuild delays = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// The portal goes away for good while reverse control was working. Each
+// rebuild that finds it missing says so with the scenario 8 message, not
+// "session ended", and the retries settle at the capped back-off. When the
+// portal comes back, the next rebuild arms and the message clears.
+func TestRebuildReportsPortalGoneForGood(t *testing.T) {
+	first, good := newFakeSession(hdLeft), newFakeSession(hdLeft)
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"}, first, good)
+	x.connect()
+	x.waitCalls(first, "Enable", 1)
+
+	x.ei.events <- ei.Event{Kind: ei.Disconnected}
+	x.waitUntil("rebuild timer 1", func() bool { return x.timers.count() == 1 })
+	if got := x.lastError(); got != captureLostMsg {
+		t.Fatalf("LastError = %q right after the loss, want %q", got, captureLostMsg)
+	}
+	x.setOpenErr(fmt.Errorf("%w: org.freedesktop.DBus.Error.ServiceUnknown", capture.ErrPortalUnavailable))
+	const attempts = 7
+	for i := 0; i < attempts; i++ {
+		x.timers.fire(i)
+		x.waitUntil(fmt.Sprintf("rebuild timer %d", i+2), func() bool { return x.timers.count() == i+2 })
+		if got := x.lastError(); got != capturePortalMissingMsg {
+			t.Fatalf("LastError = %q after attempt %d, want %q", got, i+1, capturePortalMissingMsg)
+		}
+	}
+	durs := x.timerDurs()
+	for _, d := range durs[len(durs)-3:] {
+		if d != captureRetryMax {
+			t.Errorf("rebuild delays = %v, want them to settle at %v", durs, captureRetryMax)
+			break
+		}
+	}
+
+	x.setOpenErr(nil)
+	x.timers.fire(attempts)
+	x.waitCalls(good, "Enable", 1)
+	x.waitUntil("LastError to clear", func() bool { return x.lastError() == "" })
 }
 
 // The re-Enable back-off after Disabled grows while the portal keeps
@@ -1208,8 +1314,9 @@ func TestRebuildRetriesTransientFailures(t *testing.T) {
 		t.Fatal("no LastError after the session died")
 	}
 
-	// The portal is still coming back up.
-	x.setOpenErr(fmt.Errorf("%w: org.freedesktop.DBus.Error.ServiceUnknown", capture.ErrPortalUnavailable))
+	// The portal is still coming back up and does not answer in time. (A
+	// portal that is missing outright is TestRebuildReportsPortalGoneForGood.)
+	x.setOpenErr(fmt.Errorf("capture: read the InputCapture portal version: %w", context.DeadlineExceeded))
 	x.timers.fire(0)
 	x.waitUntil("rebuild timer 2", func() bool { return x.timers.count() == 2 })
 	x.setOpenErr(nil)

@@ -91,10 +91,9 @@ func (r *captureRunner) runSession(ctx context.Context, cs *captureSession, p ca
 			continue
 		}
 		r.clearReport()
-		retries = 0 // a working arm starts the rebuild back-off over
 		slog.Info("reverse control armed", "edge", a.edge, "zone", a.zone, "peer", p.remote)
 
-		r.pump(ctx, a, p, set.edge)
+		healthy := r.pump(ctx, a, p, set.edge)
 		edge = a.edge
 		r.end(ctx, cs, a)
 		if ctx.Err() != nil {
@@ -102,6 +101,9 @@ func (r *captureRunner) runSession(ctx context.Context, cs *captureSession, p ca
 		}
 		// pump returns with ctx alive only when the session died: the ei
 		// connection or the portal session is gone. The peer still is.
+		if healthy {
+			retries = 0 // it worked for a while: start the back-off over
+		}
 		rebuilding = true
 		r.report(captureLostMsg)
 		d := retryDelay(retries)
@@ -184,8 +186,9 @@ func (r *captureRunner) waitForEdge(ctx context.Context, p capturePeer, override
 
 // open creates the portal session (the consent dialog, unless the stored
 // token is still good) and persists the token it returns. A failure is
-// reported, except while rebuilding, when only a refusal is: the caller
-// retries anything else, and LastError already says the session is down.
+// reported, except while rebuilding, when only a refusal or a missing portal
+// is: the caller retries anything else, and LastError already says the
+// session is down.
 func (r *captureRunner) open(ctx context.Context, rebuilding bool) (*armedSession, error) {
 	old := r.settings().token
 	sess, err := r.deps.open(ctx, old)
@@ -197,10 +200,15 @@ func (r *captureRunner) open(ctx context.Context, rebuilding bool) (*armedSessio
 			r.denied = true
 			r.mu.Unlock()
 			r.report(captureDeniedMsg)
-		case rebuilding:
 		case errors.Is(err, capture.ErrPortalUnavailable):
-			slog.Info("capture: no input capture portal", "err", err)
+			// Also while rebuilding: the portal may be gone for good, and
+			// this says so rather than "session ended". The caller keeps
+			// retrying at the capped back-off in case it comes back.
+			if !rebuilding {
+				slog.Info("capture: no input capture portal", "err", err)
+			}
 			r.report(capturePortalMissingMsg)
+		case rebuilding:
 		default:
 			r.report(captureFailure("open the input capture session", err))
 		}
@@ -309,21 +317,28 @@ func (r *captureRunner) enableIfLocal(a *armedSession) error {
 }
 
 // pump feeds the session's ei events and portal signals to the Machine until
-// the runner stops it (ctx done) or the session dies.
-func (r *captureRunner) pump(ctx context.Context, a *armedSession, p capturePeer, override string) {
+// the runner stops it (ctx done) or the session dies. It reports whether the
+// session proved healthy: it stayed up for the stability window, or it
+// captured the pointer.
+func (r *captureRunner) pump(ctx context.Context, a *armedSession, p capturePeer, override string) (healthy bool) {
 	m := r.m
 	sigs := a.sess.Signals()
 	var reenable <-chan time.Time
+	stable := r.deps.after(r.deps.stableWait)
 	retries := 0
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return healthy
+
+		case <-stable:
+			stable = nil
+			healthy = true
 
 		case ev, ok := <-a.events:
 			if !ok {
 				slog.Warn("capture: the ei connection closed")
-				return
+				return healthy
 			}
 			// The hot path: one Do per event. Do takes a non-escaping
 			// func, so this closure lives on the stack.
@@ -331,7 +346,7 @@ func (r *captureRunner) pump(ctx context.Context, a *armedSession, p capturePeer
 			r.h.Do(func() { err = m.OnCaptureEvent(ev) })
 			if errors.Is(err, network.ErrCaptureDisconnected) {
 				slog.Warn("capture: the ei connection ended", "reason", ev.Reason, "explanation", ev.Explanation)
-				return
+				return healthy
 			}
 			if err != nil {
 				slog.Debug("forwarding captured input failed", "err", err)
@@ -340,7 +355,7 @@ func (r *captureRunner) pump(ctx context.Context, a *armedSession, p capturePeer
 		case sig, ok := <-sigs:
 			if !ok {
 				slog.Warn("capture: the portal ended the session")
-				return
+				return healthy
 			}
 			switch sig.Kind {
 			case capture.ZonesChanged:
@@ -364,6 +379,7 @@ func (r *captureRunner) pump(ctx context.Context, a *armedSession, p capturePeer
 			default:
 				if sig.Kind == capture.Activated {
 					retries = 0
+					healthy = true
 				}
 				r.h.Do(func() { deliver(m, sig) })
 			}

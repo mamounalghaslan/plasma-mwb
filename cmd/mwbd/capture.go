@@ -63,10 +63,17 @@ const (
 	// session context can never skip the Release that puts the pointer back.
 	captureCallTimeout = 5 * time.Second
 	// captureRetryBase and captureRetryMax shape the back-off for re-enabling
-	// a session the portal disabled and for rebuilding a dead one. Both start
-	// over after a successful arm.
+	// a session the portal disabled and for rebuilding a dead one. The first
+	// starts over after a successful arm; the rebuild back-off only once the
+	// session has proved healthy (see captureStableWait).
 	captureRetryBase = time.Second
 	captureRetryMax  = 30 * time.Second
+	// captureStableWait is how long an armed session must stay up, without
+	// capturing the pointer, before it counts as healthy and the rebuild
+	// back-off starts over. Arming alone is not enough: a session that arms
+	// and dies at once would otherwise be rebuilt every second, and without
+	// a remembered restore token every rebuild pops the consent dialog.
+	captureStableWait = 10 * time.Second
 	// captureShutdownWait bounds how long shutdown waits for the capture
 	// teardown before it says ByeBye and closes the socket anyway. The
 	// teardown needs the handler's lock, and a ReceiveLoop stuck in a send
@@ -93,15 +100,18 @@ type captureDeps struct {
 	after func(time.Duration) <-chan time.Time
 	// edgeWait is how long to wait for the layout; see captureEdgeWait.
 	edgeWait time.Duration
+	// stableWait is the session stability window; see captureStableWait.
+	stableWait time.Duration
 }
 
 // realCaptureDeps wires the real InputCapture portal and ei client. It is
 // deliberately not unit-tested.
 func realCaptureDeps() captureDeps {
 	return captureDeps{
-		probeDeps: probeDeps{open: openPortalSession, dialEI: dialEIStream("mwbd")},
-		after:     time.After,
-		edgeWait:  captureEdgeWait,
+		probeDeps:  probeDeps{open: openPortalSession, dialEI: dialEIStream("mwbd")},
+		after:      time.After,
+		edgeWait:   captureEdgeWait,
+		stableWait: captureStableWait,
 	}
 }
 
@@ -253,6 +263,9 @@ func newCaptureRunner(
 ) *captureRunner {
 	if deps.after == nil {
 		deps.after = time.After
+	}
+	if deps.stableWait == 0 {
+		deps.stableWait = captureStableWait
 	}
 	r := &captureRunner{
 		ctx: ctx, h: h, m: m, store: store, deps: deps,
