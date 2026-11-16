@@ -1,7 +1,9 @@
 package config
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -183,5 +185,98 @@ func TestSavePreservesAutoConnectFalse(t *testing.T) {
 	}
 	if cfg.ConnectOnStart() {
 		t.Error("autoconnect = false was lost across Save and Load")
+	}
+}
+
+func TestLoadDefaultsControlWindowsFalse(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "host = \"10.0.0.5\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ControlWindows {
+		t.Error("ControlWindows = true for a config with no control_windows key, want false")
+	}
+	if cfg.CaptureRestoreToken != "" || cfg.ControlEdge != "" {
+		t.Errorf("token %q, edge %q; want both empty", cfg.CaptureRestoreToken, cfg.ControlEdge)
+	}
+}
+
+func TestLoadReadsControlWindows(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "host = \"10.0.0.5\"\ncontrol_windows = true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.ControlWindows {
+		t.Error("ControlWindows = false with control_windows = true")
+	}
+}
+
+func TestSaveRoundTripsCaptureToken(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	in := &Config{Host: "10.0.0.5", Port: 15100, ControlWindows: true, CaptureRestoreToken: "tok-1", ControlEdge: "left"}
+	if err := Save(path, in); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`control_windows = true`, `capture_restore_token = "tok-1"`, `control_edge = "left"`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("saved file lacks %s:\n%s", want, b)
+		}
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.ControlWindows || cfg.CaptureRestoreToken != "tok-1" || cfg.ControlEdge != "left" {
+		t.Errorf("round trip = %v, %q, %q; want true, tok-1, left", cfg.ControlWindows, cfg.CaptureRestoreToken, cfg.ControlEdge)
+	}
+}
+
+// captureLog routes slog to a buffer for one test.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &buf
+}
+
+// A bad control_edge must not stop the daemon from starting when reverse
+// control is off: it is not used, so it is only warned about. The value is
+// kept, so a Save does not rewrite the user's file.
+func TestLoadWarnsAboutUnknownControlEdgeWhenControlWindowsOff(t *testing.T) {
+	logs := captureLog(t)
+	cfg, err := Load(writeConfig(t, "host = \"10.0.0.5\"\ncontrol_edge = \"sideways\"\n"))
+	if err != nil {
+		t.Fatalf("Load() error = %v, want the bad control_edge ignored", err)
+	}
+	if cfg.ControlEdge != "sideways" {
+		t.Errorf("ControlEdge = %q, want the file's value kept", cfg.ControlEdge)
+	}
+	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "control_edge") {
+		t.Errorf("log = %q, want a warning naming control_edge", logs.String())
+	}
+}
+
+// With reverse control on, a bad control_edge is the capture runner's to
+// report (as a capture: LastError the widget shows), not a start-up failure.
+func TestLoadKeepsUnknownControlEdgeForTheRunnerWhenControlWindowsOn(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "host = \"10.0.0.5\"\ncontrol_windows = true\ncontrol_edge = \"sideways\"\n"))
+	if err != nil {
+		t.Fatalf("Load() error = %v, want the start-up to go ahead", err)
+	}
+	if cfg.ControlEdge != "sideways" || !cfg.ControlWindows {
+		t.Errorf("ControlEdge = %q, ControlWindows = %v; want sideways, true", cfg.ControlEdge, cfg.ControlWindows)
+	}
+}
+
+func TestLoadStillRefusesKeyField(t *testing.T) {
+	path := writeConfig(t, "host = \"10.0.0.5\"\ncontrol_windows = true\ncapture_restore_token = \"t\"\nkey = \"hunter2\"\n")
+	if _, err := Load(path); !errors.Is(err, ErrKeyInFile) {
+		t.Fatalf("Load() error = %v, want ErrKeyInFile", err)
 	}
 }

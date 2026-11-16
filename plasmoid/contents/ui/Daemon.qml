@@ -31,7 +31,25 @@ Item {
     readonly property string host: { revision; return _read("Host", ""); }
     readonly property string machineName: { revision; return _read("MachineName", ""); }
     readonly property string remoteName: { revision; return _read("RemoteName", ""); }
-    readonly property bool hasFocus: { revision; return _read("HasFocus", false) === true; }
+    // Where input goes: "local", "remote-here" (Windows drives this machine) or
+    // "here-remote" (this machine drives Windows). A daemon older than
+    // Direction publishes only the boolean HasFocus, which meant exactly
+    // "remote-here", so fall back to it rather than showing "local" while input
+    // is in fact crossing over.
+    readonly property string direction: {
+        revision;
+        const d = _read("Direction", "");
+        if (d === "local" || d === "remote-here" || d === "here-remote") {
+            return d;
+        }
+        return _read("HasFocus", false) === true ? "remote-here" : "local";
+    }
+    // True while the peer drives this machine. Kept for callers that only care
+    // about that one state.
+    readonly property bool hasFocus: direction === "remote-here"
+    // Mirrors control_windows in the daemon's config: whether this machine may
+    // take its mouse and keyboard over to the Windows machine.
+    readonly property bool controlWindows: { revision; return _read("ControlWindows", false) === true; }
     // `real`, not `int`: D-Bus signature 'x' is a 64-bit integer, and during the
     // initial bulk property refresh the value arrives as a Plasma::DBus::INT64
     // that QML cannot assign to an int -- it logs "Unable to assign
@@ -116,6 +134,7 @@ Item {
     function connect(onOk, onError) { _call("Connect", [], onOk, onError); }
     function disconnect(onOk, onError) { _call("Disconnect", [], onOk, onError); }
     function setConfig(host, name, onOk, onError) { _call("SetConfig", [host, name], onOk, onError); }
+    function setControlWindows(on, onOk, onError) { _call("SetControlWindows", [on], onOk, onError); }
     function setSecurityKey(key, onOk, onError) { _call("SetSecurityKey", [key], onOk, onError); }
     function clearSecurityKey(onOk, onError) { _call("ClearSecurityKey", [], onOk, onError); }
 

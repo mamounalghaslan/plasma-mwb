@@ -56,3 +56,96 @@ func TestVKToKeyCode(t *testing.T) {
 		})
 	}
 }
+
+// roundTripAliases lists VK codes whose evdev key maps back to a different VK.
+// It is empty today because vkMap is one-to-one; an entry here documents a
+// deliberate collision rather than letting the test silently weaken.
+var roundTripAliases = map[int32]int32{}
+
+func TestKeyCodeToVKRoundTrip(t *testing.T) {
+	for vk := range vkMap {
+		code, ok := VKToKeyCode(vk)
+		if !ok {
+			t.Fatalf("VKToKeyCode(0x%X) not ok for a vkMap entry", vk)
+		}
+		got, _, ok := KeyCodeToVK(code)
+		if !ok {
+			t.Errorf("KeyCodeToVK(%d) not ok (from VK 0x%X)", code, vk)
+			continue
+		}
+		want := vk
+		if alias, has := roundTripAliases[vk]; has {
+			want = alias
+		}
+		if got != want {
+			t.Errorf("KeyCodeToVK(VKToKeyCode(0x%X)) = 0x%X, want 0x%X", vk, got, want)
+		}
+	}
+}
+
+// TestForwardMapCoversLettersDigitsAndFunctionKeys guards the ranges the brief
+// calls out, so a gap in either direction shows up by name.
+func TestForwardMapCoversLettersDigitsAndFunctionKeys(t *testing.T) {
+	var ranges = [][2]int32{{0x30, 0x39}, {0x41, 0x5A}, {0x70, 0x87}}
+	for _, r := range ranges {
+		for vk := r[0]; vk <= r[1]; vk++ {
+			code, ok := VKToKeyCode(vk)
+			if !ok {
+				t.Errorf("VK 0x%X missing from vkMap", vk)
+				continue
+			}
+			if got, _, ok := KeyCodeToVK(code); !ok || got != vk {
+				t.Errorf("VK 0x%X does not round trip: got 0x%X, %v", vk, got, ok)
+			}
+		}
+	}
+}
+
+func TestExtendedKeys(t *testing.T) {
+	tests := []struct {
+		name    string
+		code    uint16
+		wantVK  int32
+		wantExt bool
+	}{
+		{"right ctrl", KEY_RIGHTCTRL, 0xA3, true},
+		{"left ctrl", KEY_LEFTCTRL, 0xA2, false},
+		{"right alt", KEY_RIGHTALT, 0xA5, true},
+		{"left alt", KEY_LEFTALT, 0xA4, false},
+		{"numpad enter", KEY_KPENTER, 0x0D, true},
+		{"main enter", KEY_ENTER, 0x0D, false},
+		{"numpad divide", KEY_KPSLASH, 0x6F, true},
+		{"arrow up", KEY_UP, 0x26, true},
+		{"delete", KEY_DELETE, 0x2E, true},
+		{"left win", KEY_LEFTMETA, 0x5B, true},
+		{"print screen", KEY_SYSRQ, 0x2C, true},
+		{"pause", KEY_PAUSE, 0x13, true},
+		{"letter a", KEY_A, 0x41, false},
+		{"numpad 7", KEY_KP7, 0x67, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vk, ext, ok := KeyCodeToVK(tt.code)
+			if !ok || vk != tt.wantVK || ext != tt.wantExt {
+				t.Errorf("KeyCodeToVK(%d) = (0x%X, %v, %v); want (0x%X, %v, true)",
+					tt.code, vk, ext, ok, tt.wantVK, tt.wantExt)
+			}
+		})
+	}
+}
+
+// TestEveryExtendedKeyIsMapped makes sure an entry in extendedKeys is never a
+// code the inverse map cannot translate, which would make it dead weight.
+func TestEveryExtendedKeyIsMapped(t *testing.T) {
+	for code := range extendedKeys {
+		if _, _, ok := KeyCodeToVK(code); !ok {
+			t.Errorf("extendedKeys holds %d but KeyCodeToVK does not know it", code)
+		}
+	}
+}
+
+func TestUnknownKeyCode(t *testing.T) {
+	if _, _, ok := KeyCodeToVK(0x2ff); ok {
+		t.Error("KeyCodeToVK(0x2ff) ok, want unknown")
+	}
+}

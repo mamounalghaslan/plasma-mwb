@@ -34,10 +34,12 @@ func (e Edge) String() string {
 	return "none"
 }
 
-// jumpPixels matches MWB's JUMP_PIXELS. A switch request places the pointer
+// JumpPixels matches MWB's JUMP_PIXELS. A switch request places the pointer
 // this far inside the far edge of the next machine rather than exactly on it,
-// so the machine it just left does not immediately claim it back.
-const jumpPixels = 2
+// so the machine it just left does not immediately claim it back. The
+// direction state machine uses it too, to hand the local pointer back just
+// inside the edge it left by.
+const JumpPixels = 2
 
 // NearestEdge reports which boundary a normalized entry position sits closest
 // to.
@@ -86,7 +88,7 @@ func (c *Cursor) PinnedEdge() Edge {
 }
 
 // SwitchPoint returns the normalized position to hand to the machine on the
-// far side of e: mirrored to the opposite boundary, jumpPixels inside it, with
+// far side of e: mirrored to the opposite boundary, JumpPixels inside it, with
 // the other axis carried over unchanged.
 //
 // Leaving by our right edge means entering the next machine from its left, so
@@ -96,8 +98,8 @@ func (m Mapper) SwitchPoint(e Edge, x, y int32) (int32, int32) {
 	if m.desktop.W <= 0 || m.desktop.H <= 0 {
 		return x, y
 	}
-	jx := int32(jumpPixels * absMax / m.desktop.W)
-	jy := int32(jumpPixels * absMax / m.desktop.H)
+	jx := int32(JumpPixels * absMax / m.desktop.W)
+	jy := int32(JumpPixels * absMax / m.desktop.H)
 
 	switch e {
 	case EdgeRight:

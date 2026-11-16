@@ -4,8 +4,10 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
@@ -26,7 +28,24 @@ type Config struct {
 	// keeps "unset" distinct from an explicit false, so a Config built in code
 	// without this field still connects on start.
 	AutoConnect *bool `toml:"autoconnect,omitempty"`
+
+	// ControlWindows arms a screen-edge barrier so this machine's mouse and
+	// keyboard drive the peer when the pointer crosses it. Off by default:
+	// it needs a one-time permission dialog from the InputCapture portal.
+	ControlWindows bool `toml:"control_windows"`
+	// CaptureRestoreToken is the portal's token for the approval above,
+	// written by the daemon so the dialog is not shown again. It is not a
+	// secret: it only lets this user's session skip a dialog it already
+	// answered.
+	CaptureRestoreToken string `toml:"capture_restore_token,omitempty"`
+	// ControlEdge overrides the screen edge that leads to the peer: left,
+	// right, top or bottom. Empty derives it from the peer's machine layout.
+	ControlEdge string `toml:"control_edge,omitempty"`
 }
+
+// controlEdges are the values control_edge accepts, spelled as input.Edge
+// prints them. Load does not reject anything else: see the check there.
+var controlEdges = []string{"left", "right", "top", "bottom"}
 
 // ConnectOnStart reports whether the daemon should dial the host as soon as it
 // starts, rather than waiting for the widget to call Connect.
@@ -43,6 +62,10 @@ type fileConfig struct {
 	TargetScreen string `toml:"target_screen"`
 	AutoConnect  *bool  `toml:"autoconnect"`
 	Key          string `toml:"key"`
+
+	ControlWindows      bool   `toml:"control_windows"`
+	CaptureRestoreToken string `toml:"capture_restore_token"`
+	ControlEdge         string `toml:"control_edge"`
 }
 
 // maxNameLen is how many bytes MWB puts on the wire for a machine name.
@@ -103,9 +126,21 @@ func Load(path string) (*Config, error) {
 		Port:         fc.Port,
 		TargetScreen: fc.TargetScreen,
 		AutoConnect:  fc.AutoConnect,
+
+		ControlWindows:      fc.ControlWindows,
+		CaptureRestoreToken: fc.CaptureRestoreToken,
+		ControlEdge:         fc.ControlEdge,
 	}
 	if cfg.Host == "" {
 		return nil, fmt.Errorf("config: host is required")
+	}
+	if cfg.ControlEdge != "" && !slices.Contains(controlEdges, cfg.ControlEdge) && !cfg.ControlWindows {
+		// Unused while reverse control is off, so it must not keep the
+		// daemon from starting. With control_windows on, the capture runner
+		// reports it as a capture: LastError the widget shows. The value is
+		// kept either way, so a Save leaves the user's file as written.
+		slog.Warn("config: ignoring control_edge while control_windows is off",
+			"control_edge", cfg.ControlEdge, "want", controlEdges)
 	}
 	if cfg.Port == 0 {
 		cfg.Port = 15100

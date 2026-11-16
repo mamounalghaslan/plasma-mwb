@@ -32,13 +32,17 @@ MouseArea {
         active: compact.containsMouse
     }
 
-    // Focus indicator: input is currently landing on this machine.
+    // Focus indicator: input is not local. Green while Windows drives this
+    // machine, the highlight colour while this machine drives Windows --
+    // the same two colours as the popup's driving strip.
     Rectangle {
-        visible: compact.daemon.hasFocus
+        visible: compact.daemon.direction !== "local"
         width: Math.round(parent.width / 4)
         height: width
         radius: width / 2
-        color: Kirigami.Theme.positiveTextColor
+        color: compact.daemon.direction === "here-remote"
+            ? Kirigami.Theme.highlightColor
+            : Kirigami.Theme.positiveTextColor
         anchors {
             right: parent.right
             bottom: parent.bottom

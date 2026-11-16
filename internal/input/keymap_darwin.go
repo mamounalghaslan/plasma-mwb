@@ -164,3 +164,10 @@ func VKToKeyCode(vk int32) (uint16, bool) {
 	code, ok := vkMap[vk]
 	return code, ok
 }
+
+// KeyCodeToVK is the outbound direction, which only the Linux capture path
+// drives. It exists so internal/network, which is platform-neutral, still
+// builds on macOS; every code is reported unknown there.
+func KeyCodeToVK(code uint16) (vk int32, extended bool, ok bool) {
+	return 0, false, false
+}

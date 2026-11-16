@@ -291,3 +291,47 @@ func TestCursorStartsAwayFromEveryEdge(t *testing.T) {
 		t.Errorf("centred cursor is pinned to %v, want no edge", got)
 	}
 }
+
+func TestScaleDeltaFKeepsFractionalPixels(t *testing.T) {
+	m := NewMapper(display.Rect{W: 1920, H: 1080}, display.Rect{})
+	sx, sy := m.ScaleDeltaF(0.5, -0.25)
+	if want := 0.5 / 1920 * absMax; math.Abs(sx-want) > 1e-9 {
+		t.Errorf("sx = %v, want %v", sx, want)
+	}
+	if want := -0.25 / 1080 * absMax; math.Abs(sy-want) > 1e-9 {
+		t.Errorf("sy = %v, want %v", sy, want)
+	}
+	if x, y := (Mapper{}).ScaleDeltaF(3, 4); x != 0 || y != 0 {
+		t.Errorf("zero desktop: got (%v, %v), want (0, 0)", x, y)
+	}
+}
+
+// A 32:9 desktop driving a 16:9 peer: the same pixel distance must cover the
+// same fraction of the peer's height and of the peer's width scaled by its
+// aspect, i.e. equal on-screen distance in both axes.
+func TestScaleDeltaAspectEvensOutAxesForAWideDesktop(t *testing.T) {
+	m := NewMapper(display.Rect{W: 5120, H: 1440}, display.Rect{})
+	const peerAspect = 16.0 / 9
+	sx, sy := m.ScaleDeltaAspect(100, 100, peerAspect)
+	// On the peer, x travels sx/absMax of its width and y sy/absMax of its
+	// height; width = aspect * height, so the distances match when
+	// sx*aspect == sy.
+	if got, want := sx*peerAspect, sy; math.Abs(got-want) > 1e-6 {
+		t.Errorf("peer distance x = %v heights, y = %v heights; want equal", got/absMax, want/absMax)
+	}
+	if want := 100.0 / 1440 * absMax; math.Abs(sy-want) > 1e-9 {
+		t.Errorf("sy = %v, want the unchanged vertical scale %v", sy, want)
+	}
+}
+
+func TestScaleDeltaAspectIsANoOpForAMatchingShape(t *testing.T) {
+	m := NewMapper(display.Rect{W: 1920, H: 1080}, display.Rect{})
+	ax, ay := m.ScaleDeltaAspect(7, -3, 16.0/9)
+	fx, fy := m.ScaleDeltaF(7, -3)
+	if math.Abs(ax-fx) > 1e-9 || math.Abs(ay-fy) > 1e-9 {
+		t.Errorf("16:9 desktop: got (%v, %v), want ScaleDeltaF's (%v, %v)", ax, ay, fx, fy)
+	}
+	if x, y := m.ScaleDeltaAspect(7, -3, 0); math.Abs(x-fx) > 1e-9 || math.Abs(y-fy) > 1e-9 {
+		t.Errorf("zero aspect: got (%v, %v), want ScaleDeltaF's", x, y)
+	}
+}

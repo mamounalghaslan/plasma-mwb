@@ -42,9 +42,14 @@ PlasmoidItem {
         }
         switch (daemon.state) {
         case "connected":
-            return daemon.hasFocus
-                ? i18n("Receiving input from %1", daemon.remoteName)
-                : i18n("Connected to %1", daemon.remoteName);
+            switch (daemon.direction) {
+            case "remote-here":
+                return i18n("Receiving input from %1", daemon.remoteName);
+            case "here-remote":
+                return i18n("Controlling %1", daemon.remoteName);
+            default:
+                return i18n("Connected to %1", daemon.remoteName);
+            }
         case "connecting":
             return i18n("Connecting to %1…", daemon.host);
         case "error":

@@ -3,16 +3,28 @@ package network
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/protocol"
 )
+
+// sendTimeout bounds one packet write. A packet is a few dozen bytes, so a
+// write that cannot finish in this time means the peer has stopped reading
+// (it vanished, or the link died without a reset) and the socket buffer is
+// full. Without a bound such a write blocks until TCP gives up, about 15
+// minutes, while the caller holds the handler's lock: with this machine
+// driving the peer, nothing could hand the pointer back meanwhile.
+//
+// This is a var rather than a const only so tests can shorten it.
+var sendTimeout = 2 * time.Second
 
 // Conn represents an established, encrypted MWB connection.
 type Conn struct {
@@ -23,6 +35,10 @@ type Conn struct {
 	MachineID  uint32
 	LocalName  string
 	RemoteName string
+	// RemoteID is the peer's machine id, taken from the Src of its verified
+	// HandshakeAck (MWB's TcpSend stamps its own id there). Packets that
+	// drive the peer are addressed to it. 0 if the peer did not say.
+	RemoteID uint32
 
 	// sendMu serialises writes to enc. Since the heartbeat runs on its own
 	// goroutine it can send at the same moment ReceiveLoop answers a Hi or a
@@ -175,7 +191,10 @@ func (c *Conn) doHandshake(machineName string) error {
 				pkt.Handshake.Machine3 == expect3 &&
 				pkt.Handshake.Machine4 == expect4 {
 				c.RemoteName = pkt.MachineName()
-				slog.Info("handshake complete", "remote", c.RemoteName)
+				if pkt.Src != protocol.IDAll {
+					c.RemoteID = pkt.Src
+				}
+				slog.Info("handshake complete", "remote", c.RemoteName, "remote_id", c.RemoteID)
 				return nil
 			}
 			return fmt.Errorf("handshake verification failed")
@@ -188,20 +207,38 @@ func (c *Conn) doHandshake(machineName string) error {
 // SendPacket marshals, stamps, and sends a packet.
 // Automatically assigns an incrementing packet ID (starting at 1) to avoid
 // the server's dedup ring buffer which is zero-initialized.
+//
+// Each write gets sendTimeout. A write that fails, timed out or otherwise,
+// closes the connection: a partial write has left the CBC stream out of step
+// with the peer anyway, and closing makes ReceiveLoop fail, which runs the
+// peer-lost path (the pointer comes home) and hands over to the reconnect
+// back-off. Closing the raw socket does not take sendMu, so it cannot
+// deadlock with a writer, and any later send fails at once.
 func (c *Conn) SendPacket(p *protocol.Packet) error {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
 	p.ID = c.nextID.Add(1)
 	buf := p.Marshal()
 	protocol.StampPacket(buf, c.magic)
-	_, err := c.enc.Write(buf)
-	return err
+	_ = c.raw.SetWriteDeadline(time.Now().Add(sendTimeout))
+	if _, err := c.enc.Write(buf); err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			slog.Warn("the peer stopped reading; closing the connection", "timeout", sendTimeout)
+		}
+		_ = c.raw.Close()
+		return err
+	}
+	return nil
 }
 
 // LocalMachineID returns the ID this daemon announced to the peer. The handler
 // needs it to stamp the Src of packets it originates, such as the switch-back
 // request.
 func (c *Conn) LocalMachineID() uint32 { return c.MachineID }
+
+// RemoteMachineID returns the peer's machine id learned in the handshake, or
+// 0 if it was not announced.
+func (c *Conn) RemoteMachineID() uint32 { return c.RemoteID }
 
 // RecvPacket reads, validates, and unmarshals a packet.
 func (c *Conn) RecvPacket() (*protocol.Packet, error) {

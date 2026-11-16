@@ -18,6 +18,16 @@ KCM.SimpleKCM {
     // one file" constraint still holds: this file imports no D-Bus module.
     Daemon { id: daemon }
 
+    // A click on the reverse-control box replaces its `checked` binding, so
+    // this is what keeps it following the daemon afterwards: after a restart,
+    // or a change made from elsewhere.
+    Connections {
+        target: daemon
+        function onControlWindowsChanged() {
+            controlBox.checked = daemon.controlWindows;
+        }
+    }
+
     // The two hooks Plasma's config dialog looks for on the current page, both
     // read out of AppletConfiguration.qml:
     //
@@ -63,7 +73,7 @@ KCM.SimpleKCM {
 
         QQC2.TextField {
             id: hostField
-            Kirigami.FormData.label: i18n("Windows host:")
+            Kirigami.FormData.label: i18n("Windows address:")
             placeholderText: i18n("Hostname or IP address")
             text: daemon.host
             // textEdited, not textChanged: this must not fire when the daemon
@@ -98,6 +108,40 @@ KCM.SimpleKCM {
             wrapMode: Text.WordWrap
             font: Kirigami.Theme.smallFont
             text: i18n("The key is stored in KWallet and never written to disk in plain text.")
+        }
+
+        Item { Kirigami.FormData.isSection: true }
+
+        // Applied the moment it is toggled, not with Apply/OK: it is a switch,
+        // not a field, and the daemon opens or closes the capture session as
+        // soon as it hears. Nothing is stored in the applet; the box follows
+        // the daemon's property.
+        QQC2.CheckBox {
+            id: controlBox
+            Kirigami.FormData.label: i18n("Reverse control:")
+            text: i18n("Let this machine control the Windows machine")
+            // Setting control_windows with no config to put it in is refused.
+            enabled: daemon.running && daemon.host.length > 0
+            checked: daemon.controlWindows
+            onToggled: {
+                // The user's click replaces the binding above, so the box
+                // would stop following the daemon. Re-bound below.
+                daemon.setControlWindows(checked, function() {
+                    if (!page) { return; } // see _sendKey
+                    page.report("", false);
+                }, function(err) {
+                    if (!page) { return; }
+                    controlBox.checked = Qt.binding(function() { return daemon.controlWindows; });
+                    page.report(i18n("Could not change reverse control: %1", err), true);
+                });
+            }
+        }
+
+        QQC2.Label {
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 20
+            wrapMode: Text.WordWrap
+            font: Kirigami.Theme.smallFont
+            text: i18n("When the pointer crosses the shared screen edge, this machine's mouse and keyboard drive Windows. Plasma asks for permission the first time; tick the remember option in that dialog so it is not asked again. Press Meta+Shift+Escape to take the pointer back at any time.")
         }
 
         Item { Kirigami.FormData.isSection: true }

@@ -5,11 +5,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/config"
+	"github.com/mamounalghaslan/plasma-mwb/internal/network"
+	"github.com/mamounalghaslan/plasma-mwb/internal/protocol"
 	"github.com/mamounalghaslan/plasma-mwb/internal/secrets"
 	"github.com/mamounalghaslan/plasma-mwb/internal/state"
 )
@@ -37,21 +40,41 @@ type app struct {
 	// in the loop goroutine, so this flag is the handoff.
 	resetBackoff atomic.Bool
 
+	// capture is the reverse-control runner, nil in --fake mode and until
+	// run() has built it. Guarded by mu: D-Bus calls can arrive first.
+	capture *captureRunner
+
+	// fake is set before the service is exported and never changes: in --fake
+	// mode there is no config file and no capture runner.
+	fake bool
+
 	// cfgPath is immutable after newApp, so it is read without a.mu. An empty
 	// path means "do not persist" (--fake mode).
 	cfgPath string
+	// saveMu serialises writes of config.toml. SetConfig, SetControlWindows
+	// and the capture runner's token save run on different goroutines, and
+	// two interleaved truncate-and-write passes would corrupt the file.
+	saveMu sync.Mutex
 
 	store *state.Store
 	kick  chan struct{}
+
+	// after is time.After; tests substitute a fake clock.
+	after func(time.Duration) <-chan time.Time
 }
 
 func newApp(cfgPath string, cfg *config.Config, store *state.Store) *app {
+	// The applet's checkbox reads this property before anything has toggled
+	// it, so it must start out as the saved choice.
+	on := cfg != nil && cfg.ControlWindows
+	store.Update(func(s *state.Snapshot) { s.ControlWindows = on })
 	return &app{
 		cfgPath: cfgPath,
 		cfg:     cfg,
 		enabled: cfg != nil && cfg.ConnectOnStart(),
 		store:   store,
 		kick:    make(chan struct{}, 1),
+		after:   time.After,
 	}
 }
 
@@ -72,6 +95,10 @@ func (a *app) snapshot() (*config.Config, bool, int) {
 // it runs, setConn refuses to adopt a connection that completed during the
 // shutdown window, which is what makes SIGTERM effective even when it lands
 // mid-dial.
+//
+// The peer is told with a ByeBye first, so it drops this machine at once
+// instead of waiting for the heartbeat to time out — which matters most when
+// this machine was driving it.
 func (a *app) shutdown() {
 	a.mu.Lock()
 	a.closed = true
@@ -79,7 +106,52 @@ func (a *app) shutdown() {
 	a.conn = nil
 	a.mu.Unlock()
 	if conn != nil {
+		a.sayByeBye(conn)
 		_ = conn.Close()
+	}
+}
+
+// closeOnCancel runs shutdown when the root context ends. Without it, a
+// ReceiveLoop blocked on a read never notices cancellation, and systemctl
+// --user stop hangs until systemd SIGKILLs the process.
+//
+// Reverse control is torn down first, while the connection is still live:
+// if this machine was driving the peer, the key-ups and HideMouse that hand
+// it back must go out before the ByeBye and the close.
+func (a *app) closeOnCancel(ctx context.Context) {
+	<-ctx.Done()
+	a.captureRunner().shutdown()
+	a.shutdown()
+}
+
+// byeByeWait bounds how long shutdown waits for the ByeBye to go out.
+const byeByeWait = 500 * time.Millisecond
+
+// sayByeBye sends MWB's ByeBye (broadcast) on c if it can carry packets.
+//
+// It must never stand between shutdown and the close. A writer wedged in a
+// send (the peer stopped reading) holds the connection's send lock until its
+// write deadline, longer than byeByeWait, so the ByeBye would queue behind
+// it, and closing the socket frees that writer at once. So the ByeBye is sent from its
+// own goroutine and given byeByeWait; the caller closes either way, which
+// also ends a ByeBye still stuck.
+func (a *app) sayByeBye(c io.Closer) {
+	p, ok := c.(network.PeerConn)
+	if !ok {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pkt := &protocol.Packet{Type: protocol.ByeBye, Src: p.LocalMachineID(), Des: protocol.IDAll}
+		if err := p.SendPacket(pkt); err != nil {
+			slog.Debug("ByeBye not sent; the link is already down", "err", err)
+		}
+	}()
+	select {
+	case <-done:
+	case <-a.after(byeByeWait):
+		slog.Warn("ByeBye did not go out in time; closing the connection anyway")
 	}
 }
 
@@ -209,7 +281,7 @@ func (a *app) Disconnect() error {
 		s.Phase = state.Disconnected
 		s.RemoteName = ""
 		s.ConnectedSince = 0
-		s.HasFocus = false
+		s.Direction = state.DirectionLocal
 		s.LastError = ""
 	})
 	a.wake()
@@ -306,7 +378,7 @@ func (a *app) SetConfig(host, name string) error {
 	a.gen++
 	a.mu.Unlock()
 
-	if err := config.Save(a.cfgPath, &cfg); err != nil {
+	if err := a.persist(); err != nil {
 		return err
 	}
 	a.store.Update(func(s *state.Snapshot) {
@@ -324,4 +396,97 @@ func (a *app) SetConfig(host, name string) error {
 	a.closeConn()
 	a.wake()
 	return nil
+}
+
+// persist writes the current config. The copy is taken under saveMu, so of
+// two racing writers the later one always writes the newer config.
+func (a *app) persist() error {
+	if a.cfgPath == "" {
+		return nil
+	}
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
+	a.mu.Lock()
+	if a.cfg == nil {
+		a.mu.Unlock()
+		return nil
+	}
+	cfg := *a.cfg
+	a.mu.Unlock()
+	return config.Save(a.cfgPath, &cfg)
+}
+
+// directionState is the published name of a direction.
+func directionState(d network.Direction) string {
+	switch d {
+	case network.DirRemoteHere:
+		return state.DirectionRemoteHere
+	case network.DirHereRemote:
+		return state.DirectionHereRemote
+	}
+	return state.DirectionLocal
+}
+
+// setCapture installs the reverse-control runner.
+func (a *app) setCapture(r *captureRunner) {
+	a.mu.Lock()
+	a.capture = r
+	a.mu.Unlock()
+}
+
+func (a *app) captureRunner() *captureRunner {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.capture
+}
+
+// captureSettings is the runner's view of the config.
+func (a *app) captureSettings() captureSettings {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cfg == nil {
+		return captureSettings{}
+	}
+	return captureSettings{token: a.cfg.CaptureRestoreToken, edge: a.cfg.ControlEdge}
+}
+
+// saveCaptureToken stores the portal's restore token ("" clears it) and
+// persists the config.
+func (a *app) saveCaptureToken(token string) error {
+	a.mu.Lock()
+	if a.cfg == nil {
+		a.mu.Unlock()
+		return nil
+	}
+	a.cfg.CaptureRestoreToken = token
+	a.mu.Unlock()
+	return a.persist()
+}
+
+// SetControlWindows turns reverse control on or off and persists the choice.
+// Off returns once the capture session is closed; on starts one if a peer is
+// connected. Setting it on while it already is retries a session that failed
+// or whose permission was refused.
+//
+// In --fake mode only the published property flips, so the applet can be
+// developed: nothing is written and no session is started.
+func (a *app) SetControlWindows(on bool) error {
+	if a.fake {
+		a.store.Update(func(s *state.Snapshot) { s.ControlWindows = on })
+		return nil
+	}
+	if a.cfgPath == "" {
+		return fmt.Errorf("no config path: SetControlWindows is disabled in --fake mode")
+	}
+	a.mu.Lock()
+	if a.cfg == nil {
+		a.mu.Unlock()
+		return fmt.Errorf("not configured: call SetConfig first")
+	}
+	a.cfg.ControlWindows = on
+	a.mu.Unlock()
+
+	a.captureRunner().setEnabled(on)
+	a.store.Update(func(s *state.Snapshot) { s.ControlWindows = on })
+	return a.persist()
 }

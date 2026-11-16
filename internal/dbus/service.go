@@ -27,16 +27,27 @@ type Actions interface {
 	SetConfig(host, name string) error
 	SetSecurityKey(key string) error
 	ClearSecurityKey() error
+	SetControlWindows(on bool) error
 }
 
 // PropsFromSnapshot converts a state snapshot into D-Bus property values.
+//
+// HasFocus is deprecated and derived: it is true exactly while Direction is
+// "remote-here", the meaning it always had, so an applet that predates
+// Direction keeps working. It goes away in a later release.
 func PropsFromSnapshot(snap state.Snapshot) map[string]godbus.Variant {
+	direction := snap.Direction
+	if direction == "" {
+		direction = state.DirectionLocal
+	}
 	return map[string]godbus.Variant{
 		"State":          godbus.MakeVariant(string(snap.Phase)),
 		"Host":           godbus.MakeVariant(snap.Host),
 		"MachineName":    godbus.MakeVariant(snap.MachineName),
 		"RemoteName":     godbus.MakeVariant(snap.RemoteName),
-		"HasFocus":       godbus.MakeVariant(snap.HasFocus),
+		"Direction":      godbus.MakeVariant(direction),
+		"HasFocus":       godbus.MakeVariant(direction == state.DirectionRemoteHere),
+		"ControlWindows": godbus.MakeVariant(snap.ControlWindows),
 		"ConnectedSince": godbus.MakeVariant(snap.ConnectedSince),
 		"LastError":      godbus.MakeVariant(snap.LastError),
 		"Configured":     godbus.MakeVariant(snap.Configured),
@@ -110,6 +121,15 @@ func (s *Service) ClearSecurityKey() *godbus.Error {
 	return nil
 }
 
+// SetControlWindows turns reverse control on or off: it persists the choice
+// and starts or stops the capture session.
+func (s *Service) SetControlWindows(on bool) *godbus.Error {
+	if err := s.actions.SetControlWindows(on); err != nil {
+		return godbus.MakeFailedError(err)
+	}
+	return nil
+}
+
 // Export publishes the object, claims the bus name, and mirrors state changes
 // onto D-Bus properties until the store subscription is cancelled.
 func (s *Service) Export(conn *godbus.Conn) error {
@@ -173,7 +193,7 @@ func (s *Service) Export(conn *godbus.Conn) error {
 			for name, v := range PropsFromSnapshot(s.store.Get()) {
 				// SetMust emits PropertiesChanged unconditionally, one signal
 				// per property, with no change comparison of its own. Without
-				// this filter a single transition emits eight signals, seven
+				// this filter a single transition emits ten signals, nine
 				// of them for values that did not move — undoing the store's
 				// change filtering one layer down.
 				if prev, ok := s.last[name]; ok && prev == v.Value() {

@@ -3,6 +3,7 @@ package network
 
 import (
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -25,9 +26,20 @@ type KeyboardDevice interface {
 }
 
 // Handler processes incoming MWB packets and injects input events.
+//
+// Serialisation: HandlePacket, the deferred peer-lost reset and every Do
+// callback run under one mutex, seq. ReceiveLoop is blocked on the socket
+// most of the time, so a queue drained between packets would need its own
+// wake-up through that read; a mutex gives the same guarantee — the direction
+// Machine and the matrix are only ever touched by one caller at a time — with
+// no extra goroutine and no allocation per captured event. Fields documented
+// as "ReceiveLoop's goroutine only" may therefore also be touched inside Do.
 type Handler struct {
 	Mouse    MouseDevice
 	Keyboard KeyboardDevice
+
+	// seq serialises HandlePacket, peerLost and Do; see the type comment.
+	seq sync.Mutex
 
 	// mu guards mapper. The display watcher rewrites it from its own goroutine
 	// whenever a monitor is plugged in or removed, while ReceiveLoop reads it
@@ -68,14 +80,41 @@ type Handler struct {
 	// call — one goroutine throughout.
 	LocalName string
 
-	// OnFocus is called when input focus arrives or leaves, on transitions
-	// only. Optional; a nil sink just means nobody is listening. Called from
-	// ReceiveLoop's goroutine.
-	OnFocus func(bool)
+	// dir owns the direction of input; see SetMachine. It shares the
+	// handler's goroutine (see Machine).
+	dir *Machine
 
-	hasFocus bool
+	// OnDirection is called on every direction transition of Machine,
+	// whatever caused it: peer packets, captured input or portal signals.
+	// Optional; a nil sink just means nobody is listening. Called under the
+	// handler's lock, from ReceiveLoop or from a Do callback, so it must not
+	// call back into the handler. It replaces the old boolean focus callback:
+	// DirRemoteHere is what "focus" used to mean.
+	OnDirection func(Direction)
+
+	// OnMatrix is called, under the handler's lock, each time a complete
+	// machine layout has been received. Optional. It must not block or call
+	// back into the handler; the daemon uses it to wake its capture runner,
+	// which picks the capture edge from the layout. Set it before ReceiveLoop
+	// starts.
+	OnMatrix func()
+
+	// now is the clock behind the hand-back throttle; nil means time.Now.
+	// Tests substitute a fake so they need not sleep.
+	now func() time.Time
 
 	logged int // raw-coordinate samples logged this process
+
+	// nextMachineNoted is set once this connection's NextMachine hint has
+	// been logged; peerLost clears it.
+	nextMachineNoted bool
+
+	// injectedKeys and injectedButtons are what the peer holds down in our
+	// injector: evdev codes pressed and not yet released. A HideMouse hand-back
+	// releases them, as MWB's own receiver does, so a key the peer was
+	// holding when it switched away cannot stay stuck here.
+	injectedKeys    map[uint16]struct{}
+	injectedButtons map[uint16]struct{}
 }
 
 // PeerConn is the part of *Conn the handler needs in order to talk back.
@@ -149,8 +188,31 @@ func (h *Handler) move(x, y int32) error {
 	return h.Mouse.MoveTo(mx, my)
 }
 
+// Do runs fn serialised with HandlePacket: nothing else touches the direction
+// Machine or the matrix while it runs. The daemon's capture goroutine routes
+// every Machine call through it. fn must not call HandlePacket or Do.
+func (h *Handler) Do(fn func()) {
+	h.seq.Lock()
+	defer h.seq.Unlock()
+	fn()
+}
+
+// EdgeTowards returns the local edge that leads to the machine named peer in
+// the peer-broadcast layout, as seen by the machine named self, or EdgeNone
+// when the layout is missing, untrusted, or does not put peer next to self.
+// Call it inside Do.
+func (h *Handler) EdgeTowards(self, peer string) input.Edge {
+	return h.matrix.edgeTowards(self, peer)
+}
+
 // HandlePacket dispatches a packet to the appropriate handler.
 func (h *Handler) HandlePacket(pkt *protocol.Packet) {
+	h.seq.Lock()
+	defer h.seq.Unlock()
+	h.handlePacket(pkt)
+}
+
+func (h *Handler) handlePacket(pkt *protocol.Packet) {
 	switch pkt.Type {
 	case protocol.Mouse:
 		h.handleMouse(pkt)
@@ -161,9 +223,30 @@ func (h *Handler) HandlePacket(pkt *protocol.Packet) {
 		// arrives a few milliseconds ahead of the first input packet, so this
 		// is the earliest notice the daemon gets. Other machines' switches are
 		// not ours to act on.
+		//
+		// While this machine drives the peer the announcement is not a
+		// takeover: Windows may announce our own entry, and treating that as
+		// a takeover would bounce control straight back on every crossing.
+		// Only a Mouse packet addressed to us hands control back then.
+		//
+		// With reverse control on, the announcement is not a takeover in any
+		// direction: right after we hand control back from the peer, Windows
+		// broadcasts that this machine is active again (seen live, ~10 ms
+		// after the hand-back), which is indistinguishable from Windows
+		// switching to us. Its first Mouse packet follows within milliseconds
+		// when Windows really does take over, so wait for that.
 		if pkt.Des == h.localMachineID() || pkt.Des == protocol.IDAll {
-			h.setFocus(true)
+			if h.machine().capturing() {
+				slog.Debug("ignoring MachineSwitched while reverse control is on",
+					"des", pkt.Des, "direction", h.machine().Dir())
+				return
+			}
+			h.machine().OnPeerInput()
 		}
+	case protocol.NextMachine:
+		h.nextMachineFromPeer(pkt)
+	case protocol.HideMouse:
+		h.hideMouseFromPeer(pkt)
 	case protocol.Hello, protocol.Awake, protocol.HandshakeAck:
 		// expected control packets — ignore silently
 	default:
@@ -175,6 +258,71 @@ func (h *Handler) HandlePacket(pkt *protocol.Packet) {
 	}
 }
 
+// SetMachine installs the direction state machine the daemon configured
+// (Controller, capture session, edge, zone) and routes its transitions to
+// OnDirection. Without one the handler uses a bare Machine, which only ever
+// moves between DirLocal and DirRemoteHere. Call it from ReceiveLoop's
+// goroutine, or before ReceiveLoop starts.
+func (h *Handler) SetMachine(m *Machine) {
+	m.observe = h.directionChanged
+	h.dir = m
+}
+
+// Machine returns the direction state machine, creating a bare one if none
+// was installed.
+func (h *Handler) Machine() *Machine { return h.machine() }
+
+func (h *Handler) machine() *Machine {
+	if h.dir == nil {
+		h.SetMachine(&Machine{})
+	}
+	return h.dir
+}
+
+func (h *Handler) directionChanged(d Direction) {
+	if h.OnDirection != nil {
+		h.OnDirection(d)
+	}
+}
+
+// HasFocus reports whether the peer is driving this machine. Call it from
+// ReceiveLoop's goroutine.
+func (h *Handler) HasFocus() bool { return h.machine().HasFocus() }
+
+// peerLost resets the direction when the connection ends. A link that drops
+// while either machine drives the other must not leave the indicator stuck,
+// the barrier armed with no peer, or the pointer captured.
+func (h *Handler) peerLost() {
+	h.seq.Lock()
+	defer h.seq.Unlock()
+	h.nextMachineNoted = false
+	h.machine().OnPeerLost()
+}
+
+// nextMachineFromPeer handles a NextMachine the peer sent us. MWB's controlled
+// machine sends it to its controller when "Move mouse relatively" is on: it
+// only sees deltas, so it asks the controller to switch rather than switching
+// itself. This machine always sends absolute positions and decides the return
+// itself, so relative mode on the peer is unsupported. The request is
+// ignored: the direction stays as it is and nothing is sent back. It is
+// logged once per connection, not per packet, with the fix.
+func (h *Handler) nextMachineFromPeer(pkt *protocol.Packet) {
+	if h.nextMachineNoted {
+		slog.Debug("ignoring NextMachine from the peer", "src", pkt.Src)
+		return
+	}
+	h.nextMachineNoted = true
+	slog.Info(`the peer asked this machine to switch (NextMachine), which it does when "Move mouse relatively" is on; ignoring it. Turn that setting off in Mouse Without Borders on the peer`,
+		"src", pkt.Src, "direction", h.machine().Dir())
+}
+
+func (h *Handler) clock() time.Time {
+	if h.now != nil {
+		return h.now()
+	}
+	return time.Now()
+}
+
 // localMachineID returns the ID this daemon announced, or 0 between
 // connections.
 func (h *Handler) localMachineID() uint32 {
@@ -184,34 +332,41 @@ func (h *Handler) localMachineID() uint32 {
 	return 0
 }
 
-// setFocus records whether this machine currently receives input, reporting
-// only transitions: the sink is a D-Bus property change, not a packet counter.
-func (h *Handler) setFocus(v bool) {
-	if h.hasFocus == v {
-		return
-	}
-	h.hasFocus = v
-	slog.Debug("input focus changed", "focus", v)
-	if h.OnFocus != nil {
-		h.OnFocus(v)
-	}
-}
-
-// focusFromInput claims focus because input arrived. Input only reaches the
-// active machine, so its arrival is proof.
+// focusFromInput moves the direction to DirRemoteHere because input arrived.
+// Input only reaches the active machine, so its arrival is proof — including
+// while we drive the peer, where handleMouse lets only a Mouse packet
+// addressed to us through: the peer's user reached their own edge and took
+// control back.
 //
 // It is suppressed briefly after a hand-back. The peer keeps sending for a
 // moment after being asked to take control, and those stragglers would
-// otherwise flip the indicator straight back on.
-func (h *Handler) focusFromInput() {
-	if !h.lastSwitch.IsZero() && time.Since(h.lastSwitch) < switchThrottle {
-		return
+// otherwise flip the direction straight back.
+//
+// It reports whether the packet may be injected: never while this machine is
+// driving the peer, since the pointer is not ours to move then.
+func (h *Handler) focusFromInput() bool {
+	m := h.machine()
+	if h.lastSwitch.IsZero() || h.clock().Sub(h.lastSwitch) >= switchThrottle {
+		m.OnPeerInput()
 	}
-	h.setFocus(true)
+	if m.Dir() == DirHereRemote {
+		slog.Debug("dropping peer input while driving the peer")
+		return false
+	}
+	return true
 }
 
 func (h *Handler) handleMouse(pkt *protocol.Packet) {
-	h.focusFromInput()
+	// While we drive the peer, a Mouse packet addressed to us is the peer's
+	// user crossing back: the one packet that is a takeover. Anything else
+	// is not ours.
+	if h.machine().Dir() == DirHereRemote && pkt.Des != h.localMachineID() {
+		slog.Debug("dropping peer mouse packet not addressed to us while driving the peer", "des", pkt.Des)
+		return
+	}
+	if !h.focusFromInput() {
+		return
+	}
 	md := pkt.Mouse
 	var err error
 	switch int(md.DwFlags) {
@@ -222,27 +377,27 @@ func (h *Handler) handleMouse(pkt *protocol.Packet) {
 		}
 	case protocol.WM_LBUTTONDOWN:
 		if err = h.move(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonDown(input.BTN_LEFT)
+			err = h.buttonDown(input.BTN_LEFT)
 		}
 	case protocol.WM_LBUTTONUP:
 		if err = h.move(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonUp(input.BTN_LEFT)
+			err = h.buttonUp(input.BTN_LEFT)
 		}
 	case protocol.WM_RBUTTONDOWN:
 		if err = h.move(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonDown(input.BTN_RIGHT)
+			err = h.buttonDown(input.BTN_RIGHT)
 		}
 	case protocol.WM_RBUTTONUP:
 		if err = h.move(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonUp(input.BTN_RIGHT)
+			err = h.buttonUp(input.BTN_RIGHT)
 		}
 	case protocol.WM_MBUTTONDOWN:
 		if err = h.move(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonDown(input.BTN_MIDDLE)
+			err = h.buttonDown(input.BTN_MIDDLE)
 		}
 	case protocol.WM_MBUTTONUP:
 		if err = h.move(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonUp(input.BTN_MIDDLE)
+			err = h.buttonUp(input.BTN_MIDDLE)
 		}
 	case protocol.WM_MOUSEWHEEL:
 		delta := md.WheelDelta / 120
@@ -259,6 +414,71 @@ func (h *Handler) handleMouse(pkt *protocol.Packet) {
 	if err != nil {
 		slog.Error("mouse input error", "err", err)
 	}
+}
+
+// buttonDown injects a press and remembers it for releaseInjected.
+func (h *Handler) buttonDown(btn uint16) error {
+	if err := h.Mouse.ButtonDown(btn); err != nil {
+		return err
+	}
+	if h.injectedButtons == nil {
+		h.injectedButtons = make(map[uint16]struct{})
+	}
+	h.injectedButtons[btn] = struct{}{}
+	return nil
+}
+
+// buttonUp injects a release and forgets the press.
+func (h *Handler) buttonUp(btn uint16) error {
+	delete(h.injectedButtons, btn)
+	return h.Mouse.ButtonUp(btn)
+}
+
+// releaseInjected releases every key and button the peer still holds in our
+// injector, in code order, and forgets them. Every release is attempted.
+func (h *Handler) releaseInjected() {
+	keys := make([]uint16, 0, len(h.injectedKeys))
+	for k := range h.injectedKeys {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	buttons := make([]uint16, 0, len(h.injectedButtons))
+	for b := range h.injectedButtons {
+		buttons = append(buttons, b)
+	}
+	slices.Sort(buttons)
+	h.injectedKeys, h.injectedButtons = nil, nil
+	for _, k := range keys {
+		if err := h.Keyboard.KeyUp(k); err != nil {
+			slog.Debug("releasing a held key failed", "code", k, "err", err)
+		}
+	}
+	for _, b := range buttons {
+		if err := h.Mouse.ButtonUp(b); err != nil {
+			slog.Debug("releasing a held button failed", "button", b, "err", err)
+		}
+	}
+}
+
+// hideMouseFromPeer handles HideMouse, which the peer sends the machine it
+// stops driving. In MWB's default absolute mode the peer decides the switch
+// back itself, so this is the only notice that it has: while the peer drives
+// us it is the hand-back, and the barrier is re-armed exactly as after our
+// own switch-back request. Like MWB's receiver, it also releases whatever the
+// peer left held here. In any other direction, or addressed to another
+// machine, it changes nothing.
+func (h *Handler) hideMouseFromPeer(pkt *protocol.Packet) {
+	if pkt.Des != h.localMachineID() && pkt.Des != protocol.IDAll {
+		slog.Debug("ignoring HideMouse for another machine", "des", pkt.Des)
+		return
+	}
+	m := h.machine()
+	if m.Dir() != DirRemoteHere {
+		slog.Debug("ignoring HideMouse", "direction", m.Dir())
+		return
+	}
+	h.releaseInjected()
+	m.OnSwitchedBack()
 }
 
 // switchBackIfAtEdge hands control to the peer when the pointer runs into the
@@ -287,10 +507,11 @@ func (h *Handler) switchBackIfAtEdge(host uint32) {
 	if peer == nil {
 		return
 	}
-	if time.Since(h.lastSwitch) < switchThrottle {
+	now := h.clock()
+	if now.Sub(h.lastSwitch) < switchThrottle {
 		return
 	}
-	h.lastSwitch = time.Now()
+	h.lastSwitch = now
 
 	x, y := h.Cursor.Position()
 	sx, sy := h.currentMapper().SwitchPoint(edge, x, y)
@@ -315,10 +536,10 @@ func (h *Handler) switchBackIfAtEdge(host uint32) {
 		return
 	}
 
-	// This machine asked to give control away, so it loses focus now. There is
-	// no packet saying so: the peer announces switches only to the machine
-	// gaining control, never to the one losing it.
-	h.setFocus(false)
+	// This machine asked to give control away, so it is its own again now.
+	// There is no packet saying so: the peer announces switches only to the
+	// machine gaining control, never to the one losing it.
+	h.machine().OnSwitchedBack()
 }
 
 // handleMatrix folds a broadcast layout slot into the machine matrix.
@@ -330,6 +551,9 @@ func (h *Handler) handleMatrix(pkt *protocol.Packet) {
 		"machines", h.matrix.names, "wraps", h.matrix.circle, "oneRow", h.matrix.oneRow,
 		"self", h.LocalName,
 		"left", h.matrix.leftOf(h.LocalName), "right", h.matrix.rightOf(h.LocalName))
+	if h.OnMatrix != nil {
+		h.OnMatrix()
+	}
 }
 
 // switchesAt reports whether running into edge should hand control to another
@@ -362,7 +586,14 @@ func (h *Handler) switchesAt(edge input.Edge) bool {
 }
 
 func (h *Handler) handleKeyboard(pkt *protocol.Packet) {
-	h.focusFromInput()
+	// Keys are never a takeover: only the peer's pointer crossing back is.
+	if h.machine().Dir() == DirHereRemote {
+		slog.Debug("dropping peer keyboard packet while driving the peer")
+		return
+	}
+	if !h.focusFromInput() {
+		return
+	}
 	kd := pkt.Keyboard
 	keyCode, ok := input.VKToKeyCode(kd.WVk)
 	if !ok {
@@ -373,8 +604,12 @@ func (h *Handler) handleKeyboard(pkt *protocol.Packet) {
 	isUp := (kd.DwFlags & protocol.LLKHF_UP) != 0
 	if isUp {
 		err = h.Keyboard.KeyUp(keyCode)
-	} else {
-		err = h.Keyboard.KeyDown(keyCode)
+		delete(h.injectedKeys, keyCode)
+	} else if err = h.Keyboard.KeyDown(keyCode); err == nil {
+		if h.injectedKeys == nil {
+			h.injectedKeys = make(map[uint16]struct{})
+		}
+		h.injectedKeys[keyCode] = struct{}{}
 	}
 	if err != nil {
 		slog.Error("keyboard input error", "err", err)

@@ -14,13 +14,28 @@ const (
 	Errored      Phase = "error"
 )
 
+// Direction values: where the input currently goes. They match
+// network.Direction's String, which cmd/mwbd tests.
+const (
+	// DirectionLocal: each machine uses its own input.
+	DirectionLocal = "local"
+	// DirectionRemoteHere: the peer drives this machine.
+	DirectionRemoteHere = "remote-here"
+	// DirectionHereRemote: this machine drives the peer.
+	DirectionHereRemote = "here-remote"
+)
+
 // Snapshot is a consistent view of the daemon's state.
 type Snapshot struct {
-	Phase          Phase
-	Host           string
-	MachineName    string
-	RemoteName     string
-	HasFocus       bool
+	Phase       Phase
+	Host        string
+	MachineName string
+	RemoteName  string
+	// Direction is one of the Direction* constants. The D-Bus HasFocus
+	// property is derived from it, so it is not stored separately.
+	Direction string
+	// ControlWindows mirrors control_windows in the config.
+	ControlWindows bool
 	ConnectedSince int64
 	LastError      string
 	Configured     bool
@@ -37,7 +52,7 @@ type Store struct {
 // NewStore returns a Store in the disconnected phase.
 func NewStore() *Store {
 	return &Store{
-		snap: Snapshot{Phase: Disconnected},
+		snap: Snapshot{Phase: Disconnected, Direction: DirectionLocal},
 		subs: make(map[int]chan Snapshot),
 	}
 }
