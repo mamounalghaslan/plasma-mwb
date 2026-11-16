@@ -298,7 +298,7 @@ func (r *captureRunner) arm(ctx context.Context, a *armedSession, p capturePeer,
 	// first activation.
 	a.ctrl = &network.Controller{Peer: p.conn, Des: p.remoteID, Mapper: zoneMapper(zone), Do: r.h.Do}
 	r.install(a)
-	if err := r.enableIfLocal(a); err != nil {
+	if err := r.enableIfIdle(a); err != nil {
 		return errors.New(captureFailure("enable the barrier", err))
 	}
 	return nil
@@ -314,14 +314,15 @@ func (r *captureRunner) install(a *armedSession) {
 	})
 }
 
-// enableIfLocal arms the barrier unless the peer is driving us (it stays
-// disarmed then, and the Machine enables it on the switch back), and tells
-// the Machine the session is fresh. The direction check and Enable share one
-// Do, so a takeover cannot slip in between.
-func (r *captureRunner) enableIfLocal(a *armedSession) error {
+// enableIfIdle arms the barrier unless we are driving the peer, and tells
+// the Machine the session is fresh. It arms while the peer drives us too: the
+// person here must be able to push their own pointer through the edge and
+// take over. The direction check and Enable share one Do, so a capture cannot
+// slip in between.
+func (r *captureRunner) enableIfIdle(a *armedSession) error {
 	var err error
 	r.h.Do(func() {
-		if r.m.Dir() == network.DirLocal {
+		if r.m.Dir() != network.DirHereRemote {
 			if err = a.ctl.Enable(); err != nil {
 				return
 			}
@@ -381,7 +382,7 @@ func (r *captureRunner) pump(ctx context.Context, a *armedSession, p capturePeer
 			case capture.Disabled:
 				idle := false
 				r.h.Do(func() {
-					idle = m.Dir() == network.DirLocal
+					idle = m.Dir() != network.DirHereRemote
 					m.OnDisabled()
 				})
 				if idle {
@@ -403,8 +404,8 @@ func (r *captureRunner) pump(ctx context.Context, a *armedSession, p capturePeer
 			reenable = nil
 			var err error
 			r.h.Do(func() {
-				if m.Dir() != network.DirLocal {
-					return // a takeover since; the switch back re-enables
+				if m.Dir() == network.DirHereRemote {
+					return // a capture since; its end re-enables
 				}
 				if err = a.ctl.Enable(); err == nil {
 					m.OnArmed()
@@ -473,8 +474,9 @@ func (r *captureRunner) rearm(ctx context.Context, a *armedSession, p capturePee
 			r.drain(a)
 			a.ctrl.Peer = peer
 		}
-		// RemoteHere is already disarmed and must stay so; anything else
-		// ends a capture in progress (releasing the pointer) and disables.
+		// RemoteHere holds no capture and must stay RemoteHere: the peer
+		// still drives us. Anything else ends a capture in progress
+		// (releasing the pointer) and disables.
 		if r.m.Dir() != network.DirRemoteHere {
 			r.m.OnPeerLost()
 		}
@@ -497,7 +499,7 @@ func (r *captureRunner) rearm(ctx context.Context, a *armedSession, p capturePee
 		a.ctrl.Mapper = zoneMapper(zone)
 		r.m.Edge, r.m.Zone = edge, zone
 	})
-	if err := r.enableIfLocal(a); err != nil {
+	if err := r.enableIfIdle(a); err != nil {
 		r.report(captureFailure("enable the barrier", err))
 		return false
 	}

@@ -17,8 +17,8 @@ const (
 	// DirLocal: each machine drives itself. The capture barrier is armed.
 	DirLocal Direction = iota
 	// DirRemoteHere: the peer drives this machine and the handler injects
-	// its packets. Capture is disarmed so a stray barrier hit cannot flip
-	// direction underneath the peer.
+	// its packets. The barrier stays armed: only this machine's own pointer
+	// can hit it, and when it does the person here is taking over.
 	DirRemoteHere
 	// DirHereRemote: this machine drives the peer. Local input is captured
 	// and forwarded through the Controller; nothing is injected here.
@@ -216,16 +216,10 @@ func (m *Machine) OnActivated(id uint32, x, y float64) {
 		return
 	}
 	cx, cy := m.clampToZone(x, y)
-	if m.dir == DirRemoteHere {
-		// The barrier was hit just before Windows took over and the signal
-		// was in flight. Windows owns input now; give the pointer back where
-		// it is rather than let KWin hold it.
-		slog.Debug("activation while the peer drives us; releasing", "id", id)
-		m.release(id, cx, cy)
-		m.markReleased(id)
-		m.dropPending()
-		m.emulating = false
-		return
+	if m.dir == DirRemoteHere && m.refuseEntry(id) == "" {
+		// Seen only where no StartEmulating came first (KWin sends one, and
+		// it already took over): this machine's own pointer hit the barrier.
+		m.localTakeover(id)
 	}
 	if why := m.refuseEntry(id); why != "" {
 		// KWin is holding the pointer for a capture we cannot or must not
@@ -310,8 +304,8 @@ func (m *Machine) OnDisabled() {
 	m.emulating = false
 	m.dropPending()
 	if m.dir != DirHereRemote {
-		// Local: the daemon owns arming (it may be mid re-arm after a zone
-		// change). RemoteHere: disarmed on purpose; OnSwitchedBack re-arms.
+		// Outside a capture the daemon owns arming (it may be mid re-arm
+		// after a zone change).
 		slog.Debug("capture disabled outside a capture", "direction", m.dir)
 		return
 	}
@@ -333,18 +327,7 @@ func (m *Machine) OnCaptureEvent(ev ei.Event) error {
 		return ErrCaptureDisconnected
 	case ei.StartEmulating:
 		if m.dir == DirRemoteHere {
-			// The barrier is disarmed while the peer drives us, yet KWin was
-			// seen capturing anyway (after our own Disable, with no
-			// Activated). Nothing here will drive the peer from this
-			// capture, so hand the pointer straight back rather than hold
-			// it while its input is dropped.
-			slog.Debug("capture started while the peer drives us; releasing", "id", ev.Sequence)
-			x, y := m.edgeMidpoint()
-			m.release(ev.Sequence, x, y)
-			m.markReleased(ev.Sequence)
-			m.emulating = false
-			m.dropPending()
-			return nil
+			m.localTakeover(ev.Sequence)
 		}
 		m.halted = false
 		m.forgetReleased(ev.Sequence)
@@ -428,6 +411,22 @@ func (m *Machine) returnLocal() {
 	m.setDir(DirLocal)
 }
 
+// localTakeover handles a capture starting while the peer drives us. The
+// barrier stays armed in DirRemoteHere, and only this machine's own pointer
+// can reach it: the virtual mouse the peer drives is absolute, and KWin tests
+// barriers on relative motion only. So this is the person here picking up
+// their own mouse and pushing it through the edge, and the capture goes on
+// as from Local: buffered until Activated, then entered.
+//
+// Releasing it instead, as an earlier version did, hung the pointer: the
+// StartEmulating comes before the portal's Activated, and KDE's portal refuses
+// a Release until then ("Session is not activated"), so KWin went on holding
+// the pointer until Meta+Shift+Escape.
+func (m *Machine) localTakeover(id uint32) {
+	slog.Debug("this machine's pointer hit the edge while the peer drives us; taking over", "id", id)
+	m.setDir(DirLocal)
+}
+
 // OnPeerInput is called by the handler for Mouse, Keyboard or MachineSwitched
 // addressed to us: the peer is driving this machine.
 func (m *Machine) OnPeerInput() {
@@ -453,23 +452,22 @@ func (m *Machine) OnPeerInput() {
 		}
 		m.emulating = false
 		m.dropPending()
-		m.disable()
+		// The barrier stays armed: the person here must still be able to
+		// push their own pointer through it (see localTakeover). Disable
+		// would not stop KWin anyway: KDE's portal answers it with enable.
 	}
 	m.setDir(DirRemoteHere)
 }
 
 // OnSwitchedBack is called when the peer stops driving this machine: after
 // the handler asked it to take control back (NextMachine, relative mode), or
-// when it said so itself with HideMouse (absolute mode). This machine is its
-// own again, so re-arm the barrier.
+// when it said so itself with HideMouse (absolute mode). The barrier stayed
+// armed throughout, so there is nothing to re-arm.
 func (m *Machine) OnSwitchedBack() {
 	if m.dir != DirRemoteHere {
 		return
 	}
 	m.setDir(DirLocal)
-	if m.capturing() {
-		m.enable()
-	}
 }
 
 // OnPeerLost is called when the connection to the peer ends.

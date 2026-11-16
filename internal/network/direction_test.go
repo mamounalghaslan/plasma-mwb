@@ -400,27 +400,30 @@ func TestPeerInputWhileHereRemoteHandsOver(t *testing.T) {
 	if len(tail) != 1 || tail[0].Mouse.DwFlags != protocol.WM_LBUTTONUP {
 		t.Errorf("takeover sent %d packets, want the held button's release only", len(tail))
 	}
-	h.wantOps(t, "release", "disable")
+	h.wantOps(t, "release")
 	wantRelease(t, h.cap.calls[0], 1, 1918, float64(cy)*1080/65535)
 }
 
-func TestPeerInputWhileLocalDisablesCapture(t *testing.T) {
+// TestPeerInputWhileLocalKeepsBarrierArmed: the barrier stays armed while
+// Windows drives us, so the person at this machine can still push through it.
+// (KDE's portal ignores Disable anyway: it calls enable on KWin.)
+func TestPeerInputWhileLocalKeepsBarrierArmed(t *testing.T) {
 	h := newDirHarness(originZone, input.EdgeRight)
 	h.m.OnPeerInput()
 
 	h.wantDir(t, DirRemoteHere)
 	h.wantChanges(t, DirRemoteHere)
-	h.wantOps(t, "disable")
+	h.wantOps(t)
 	if len(h.peer.sent) != 0 {
 		t.Errorf("sent %d packets, want none", len(h.peer.sent))
 	}
 
 	h.m.OnPeerInput() // further input changes nothing
-	h.wantOps(t, "disable")
+	h.wantOps(t)
 	h.wantChanges(t, DirRemoteHere)
 }
 
-func TestSwitchedBackReEnables(t *testing.T) {
+func TestSwitchedBackLeavesBarrierAlone(t *testing.T) {
 	h := newDirHarness(originZone, input.EdgeRight)
 	h.m.OnSwitchedBack() // not from RemoteHere: nothing to do
 	h.wantOps(t)
@@ -430,7 +433,7 @@ func TestSwitchedBackReEnables(t *testing.T) {
 
 	h.wantDir(t, DirLocal)
 	h.wantChanges(t, DirRemoteHere, DirLocal)
-	h.wantOps(t, "disable", "enable")
+	h.wantOps(t)
 }
 
 func TestPeerLostWhileHereRemote(t *testing.T) {
@@ -607,20 +610,20 @@ func TestEventsWhileRemoteHereAreDropped(t *testing.T) {
 	}
 }
 
-// TestActivatedWhileRemoteHereIsReleased: a barrier hit whose signal was in
-// flight when Windows took over must not flip direction, and must not leave
-// KWin holding the pointer either.
-func TestActivatedWhileRemoteHereIsReleased(t *testing.T) {
+// TestActivatedWhileRemoteHereEnters: only this machine's own pointer can hit
+// the barrier (the virtual mouse Windows drives is absolute, and KWin tests
+// barriers on relative motion), so a barrier hit while Windows drives us is
+// the person here taking over: cross to Windows.
+func TestActivatedWhileRemoteHereEnters(t *testing.T) {
 	h := newDirHarness(originZone, input.EdgeRight)
 	h.m.OnPeerInput()
 	h.m.OnActivated(3, 1925, 300)
 
-	h.wantDir(t, DirRemoteHere)
-	h.wantChanges(t, DirRemoteHere)
-	h.wantOps(t, "disable", "release")
-	wantRelease(t, h.cap.calls[1], 3, 1919, 300)
-	if len(h.peer.sent) != 0 {
-		t.Errorf("sent %d packets, want none", len(h.peer.sent))
+	h.wantDir(t, DirHereRemote)
+	h.wantChanges(t, DirRemoteHere, DirLocal, DirHereRemote)
+	h.wantOps(t)
+	if len(h.peer.sent) != 1 {
+		t.Errorf("sent %d packets, want the entry move", len(h.peer.sent))
 	}
 }
 
@@ -697,22 +700,22 @@ func TestCaptureToggleOffKeepsRemoteHere(t *testing.T) {
 	h.wantDir(t, DirRemoteHere)
 	h.wantChanges(t, DirRemoteHere)
 
-	h.m.SetCaptureEnabled(true) // the switch-back re-arms, not the toggle
-	h.wantOps(t, "disable", "disable")
+	h.m.SetCaptureEnabled(true) // arming the new session is the daemon's job
+	h.wantOps(t, "disable")
 	h.m.OnSwitchedBack()
-	h.wantOps(t, "disable", "disable", "enable")
+	h.wantOps(t, "disable")
 }
 
 // TestDisabledOutsideCaptureLeavesArmingAlone: the table re-enables only a
-// capture the backend ended. In Local the daemon owns arming; in RemoteHere
-// the session is disarmed on purpose.
+// capture the backend ended. Outside a capture, Local or RemoteHere, the
+// daemon owns arming.
 func TestDisabledOutsideCaptureLeavesArmingAlone(t *testing.T) {
 	h := newDirHarness(originZone, input.EdgeRight)
 	h.m.OnDisabled()
 	h.wantOps(t)
 	h.m.OnPeerInput()
 	h.m.OnDisabled()
-	h.wantOps(t, "disable")
+	h.wantOps(t)
 	h.wantDir(t, DirRemoteHere)
 }
 
@@ -774,7 +777,7 @@ func TestHandlerTakeoverFromHereRemote(t *testing.T) {
 	if dh.hideMice() != 0 {
 		t.Error("sent HideMouse on a Windows takeover")
 	}
-	dh.wantOps(t, "release", "disable")
+	dh.wantOps(t, "release")
 	if len(dev.MouseMoves) != 1 {
 		t.Errorf("injected %d moves, want the takeover packet", len(dev.MouseMoves))
 	}
@@ -1034,7 +1037,7 @@ func TestWindowsTakeoverMapsEntryPoint(t *testing.T) {
 	hd.HandlePacket(mouseTo(4242, px, py))
 
 	wx, wy := hd.currentMapper().MapAbsolute(px, py)
-	want := []string{"release", "disable", fmt.Sprintf("move(%d,%d)", wx, wy)}
+	want := []string{"release", fmt.Sprintf("move(%d,%d)", wx, wy)}
 	if !reflect.DeepEqual(seq, want) {
 		t.Fatalf("calls = %v, want %v", seq, want)
 	}
@@ -1239,7 +1242,7 @@ func TestHandlerHideMouseEndsRemoteHere(t *testing.T) {
 		if got := hd.Machine().Dir(); got != DirLocal {
 			t.Fatalf("des %d: Dir() = %v after HideMouse, want local", des, got)
 		}
-		dh.wantOps(t, "disable", "enable")
+		dh.wantOps(t)
 		if !reflect.DeepEqual(*dirs, []Direction{DirRemoteHere, DirLocal}) {
 			t.Errorf("des %d: OnDirection calls = %v", des, *dirs)
 		}
@@ -1284,7 +1287,7 @@ func TestHandlerHideMouseForAnotherMachineIgnored(t *testing.T) {
 	if got := hd.Machine().Dir(); got != DirRemoteHere {
 		t.Errorf("Dir() = %v, want remote-here", got)
 	}
-	dh.wantOps(t, "disable")
+	dh.wantOps(t)
 	if len(dev.KeyUps) != 0 {
 		t.Errorf("released keys %v on someone else's HideMouse", dev.KeyUps)
 	}
@@ -1434,23 +1437,25 @@ func TestHandlerIgnoresMachineSwitchedAfterHandBack(t *testing.T) {
 	}
 }
 
-// If KWin captures the pointer while the peer drives us (live: it did so
-// after our own Disable, and sent no Activated), the capture must be handed
-// straight back, not left holding the pointer while its input is dropped.
-func TestStartEmulatingWhilePeerDrivesUsReleases(t *testing.T) {
+// TestLocalCaptureWhilePeerDrivesUsTakesOver is the live bug: Windows drove
+// this machine, the person here picked up this machine's mouse and pushed it
+// through the edge. That must cross to Windows, not release the capture: KDE's
+// portal refuses a Release that comes before its Activated ("Session is not
+// activated"), which left KWin holding the pointer until Meta+Shift+Escape.
+func TestLocalCaptureWhilePeerDrivesUsTakesOver(t *testing.T) {
 	h := newDirHarness(originZone, input.EdgeRight)
 	h.m.OnPeerInput()
 	h.cap.calls = nil
 
-	h.feed(t, startEmulating(9), motion(5, 0), motion(5, 0))
+	h.feed(t, startEmulating(9), motion(5, 0))
+	h.wantDir(t, DirLocal)
+	h.wantOps(t)
 
-	h.wantOps(t, "release")
-	x, y := h.m.edgeMidpoint()
-	wantRelease(t, h.cap.calls[0], 9, x, y)
-	if len(h.peer.sent) != 0 {
-		t.Errorf("sent %d packets to the peer, want none", len(h.peer.sent))
-	}
-	if got := h.m.Dir(); got != DirRemoteHere {
-		t.Errorf("Dir() = %v, want remote-here", got)
+	h.m.OnActivated(9, 1925, 300)
+	h.wantDir(t, DirHereRemote)
+	h.wantChanges(t, DirRemoteHere, DirLocal, DirHereRemote)
+	h.wantOps(t)
+	if len(h.peer.sent) != 2 {
+		t.Errorf("sent %d packets, want the entry move and the buffered motion", len(h.peer.sent))
 	}
 }

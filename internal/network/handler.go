@@ -340,7 +340,7 @@ func (h *Handler) localMachineID() uint32 {
 //
 // It is suppressed briefly after a hand-back. The peer keeps sending for a
 // moment after being asked to take control, and those stragglers would
-// otherwise flip the direction straight back and disarm capture.
+// otherwise flip the direction straight back.
 //
 // It reports whether the packet may be injected: never while this machine is
 // driving the peer, since the pointer is not ours to move then.

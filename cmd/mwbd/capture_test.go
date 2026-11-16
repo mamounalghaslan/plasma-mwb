@@ -797,6 +797,23 @@ func TestRunnerFailedArmKeepsRemoteHere(t *testing.T) {
 	})
 }
 
+// The barrier is armed even while Windows drives this machine: the person
+// here must be able to push their own pointer through it and take over.
+func TestRunnerArmsWhileRemoteHere(t *testing.T) {
+	s := newFakeSession(hdLeft)
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right"}, s)
+	x.h.HandlePacket(&protocol.Packet{Type: protocol.MachineSwitched, Des: protocol.IDAll})
+	x.waitDir(network.DirRemoteHere)
+
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+	x.h.Do(func() {
+		if d := x.m.Dir(); d != network.DirRemoteHere {
+			t.Errorf("Dir() = %v after arming, want remote-here", d)
+		}
+	})
+}
+
 // R10: the entry point and delta scaling use the screen the barrier sits on,
 // not the whole desktop.
 func TestRunnerControllerUsesTheArmedZone(t *testing.T) {
