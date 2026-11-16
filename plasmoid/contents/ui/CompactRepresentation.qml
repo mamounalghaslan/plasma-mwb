@@ -34,7 +34,7 @@ MouseArea {
 
     // Focus indicator: input is not local. Green while Windows drives this
     // machine, the highlight colour while this machine drives Windows --
-    // the same two colours as the popup's dot.
+    // the same two colours as the popup's driving strip.
     Rectangle {
         visible: compact.daemon.direction !== "local"
         width: Math.round(parent.width / 4)

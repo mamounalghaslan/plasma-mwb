@@ -181,7 +181,6 @@ ColumnLayout {
                 text: full.statusSubtitle
             }
         }
-
     }
 
     // Who is driving whom. When input is crossing over, this is the single

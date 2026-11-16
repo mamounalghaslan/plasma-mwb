@@ -65,7 +65,7 @@ applet's own config would be a second source of truth that silently drifts.
 3. Add the widget: "Configure System Tray…" → "Entries" → enable
    "Mouse Without Borders".
 4. Open the widget's settings (the **Configure…** button in its popup) and set
-   the Windows host and the shared security key. That is the whole
+   the Windows machine's address and the shared security key. That is the whole
    configuration.
 
 > **After `make install`, restart `plasmashell`** (`kquitapp6 plasmashell && kstart plasmashell`)
@@ -77,10 +77,12 @@ applet's own config would be a second source of truth that silently drifts.
 The tray icon reflects the daemon's state, and the popup shows:
 
 - connection state, the peer's name, and how long the link has been up
-- a focus dot with three states: green and "Here" while Windows drives this
-  machine, the theme's highlight colour and "Windows" while this machine drives
-  Windows, and grey while each machine uses its own input
-- the configured host and this machine's name
+- which machine is driving: both machines' names with an arrow from the one
+  whose mouse and keyboard are in use to the one they control, the driving
+  side in bold (green while Windows drives this machine, the theme's highlight
+  colour while this machine drives Windows), and a plain line between them
+  while each machine uses its own input
+- the Windows machine's address and this machine's name
 - errors as they happen, in the widget rather than only in the journal
 - a connect/disconnect toggle and a route into settings
 
@@ -92,8 +94,8 @@ control the Windows machine**. It takes effect at once, and is remembered
 across restarts (it is the `control_windows` key below).
 
 With it on, pushing the pointer through the screen edge that faces Windows
-hands this machine's mouse and keyboard over to it, and the dot turns to
-"Windows". This uses the desktop's InputCapture portal, so it needs Plasma 6.1
+hands this machine's mouse and keyboard over to it, and the popup's arrow
+points from this machine to Windows. This uses the desktop's InputCapture portal, so it needs Plasma 6.1
 or newer on Wayland.
 
 - **Permission.** Plasma asks for permission the first time. Tick the remember
