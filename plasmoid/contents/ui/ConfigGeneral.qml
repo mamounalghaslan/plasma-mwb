@@ -73,7 +73,7 @@ KCM.SimpleKCM {
 
         QQC2.TextField {
             id: hostField
-            Kirigami.FormData.label: i18n("Windows host:")
+            Kirigami.FormData.label: i18n("Windows address:")
             placeholderText: i18n("Hostname or IP address")
             text: daemon.host
             // textEdited, not textChanged: this must not fire when the daemon

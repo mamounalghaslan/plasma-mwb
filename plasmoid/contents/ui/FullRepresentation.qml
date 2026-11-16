@@ -19,7 +19,7 @@ ColumnLayout {
     required property Daemon daemon
 
     Layout.preferredWidth: Kirigami.Units.gridUnit * 20
-    Layout.preferredHeight: Kirigami.Units.gridUnit * 13
+    Layout.preferredHeight: Kirigami.Units.gridUnit * 16
     spacing: Kirigami.Units.smallSpacing
 
     // Uptime is derived from a Unix timestamp, so it needs a tick to stay
@@ -88,28 +88,33 @@ ColumnLayout {
         }
     }
 
-    // The focus dot has three states. Colours come from the theme, never hex:
-    // positive (green) when Windows drives this machine, the highlight colour
-    // when this machine drives Windows, and the neutral disabled colour when
-    // each machine has its own input.
-    readonly property color focusColor: {
-        switch (daemon.direction) {
-        case "remote-here": return Kirigami.Theme.positiveTextColor;
-        case "here-remote": return Kirigami.Theme.highlightColor;
-        default:            return Kirigami.Theme.disabledTextColor;
+    // Either machine can be the one whose mouse and keyboard are driving, so
+    // the popup names both and draws an arrow from the driver to the driven.
+    // A one-word state ("Here" / "Windows") left the user to work out who
+    // controls whom. Names fall back to plain words before the first Hi.
+    readonly property string localLabel: daemon.machineName.length > 0
+        ? daemon.machineName : i18n("This PC")
+    readonly property string remoteLabel: daemon.remoteName.length > 0
+        ? daemon.remoteName : i18n("Windows")
+    readonly property bool hereDrives: daemon.direction === "here-remote"
+    readonly property bool remoteDrives: daemon.direction === "remote-here"
+
+    readonly property string drivingSentence: {
+        if (hereDrives) {
+            return i18n("You're controlling %1 from this machine", remoteLabel);
         }
+        if (remoteDrives) {
+            return i18n("%1 is controlling this machine", remoteLabel);
+        }
+        return i18n("Each machine uses its own mouse and keyboard");
     }
 
-    readonly property string focusText: {
-        switch (daemon.direction) {
-        case "remote-here": return i18n("Here");
-        case "here-remote": return i18n("Windows");
-        default:
-            return daemon.remoteName.length > 0
-                ? i18n("Here / %1", daemon.remoteName)
-                : i18n("Each");
-        }
-    }
+    // Colours come from the theme, never hex: the highlight colour when this
+    // machine drives, positive (green) when Windows drives. The same pair the
+    // tray icon's corner dot uses.
+    readonly property color drivingColor: hereDrives
+        ? Kirigami.Theme.highlightColor
+        : Kirigami.Theme.positiveTextColor
 
     // A short action for the failures the user can do something about. These
     // match the messages mwbd publishes for reverse control exactly, or by a
@@ -177,27 +182,67 @@ ColumnLayout {
             }
         }
 
-        // The focus dot earns a place in the header: when input is actually
-        // crossing over, that is the single fact the popup exists to report.
-        RowLayout {
-            visible: full.daemon.state === "connected"
-            spacing: Kirigami.Units.smallSpacing
+    }
 
-            Rectangle {
-                width: Math.round(Kirigami.Units.iconSizes.small / 2)
-                height: width
-                radius: width / 2
+    // Who is driving whom. When input is crossing over, this is the single
+    // fact the popup exists to report, so it gets its own row rather than a
+    // dot in the header's corner.
+    ColumnLayout {
+        Layout.fillWidth: true
+        Layout.topMargin: Kirigami.Units.largeSpacing
+        visible: full.daemon.running && full.daemon.state === "connected"
+        spacing: Kirigami.Units.smallSpacing
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.largeSpacing
+
+            // Equal preferred widths keep the arrow centred however long
+            // either name is; a long name elides instead of pushing it.
+            PlasmaComponents.Label {
+                Layout.fillWidth: true
+                Layout.preferredWidth: 1
+                horizontalAlignment: Text.AlignRight
+                elide: Text.ElideRight
+                font.bold: full.hereDrives
+                color: full.hereDrives ? full.drivingColor : Kirigami.Theme.textColor
+                text: full.localLabel
+            }
+
+            Kirigami.Icon {
+                visible: full.hereDrives || full.remoteDrives
+                source: full.hereDrives ? "go-next" : "go-previous"
+                color: full.drivingColor
+                Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
+                Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
                 Layout.alignment: Qt.AlignVCenter
-                color: full.focusColor
+            }
+
+            // Neither machine drives the other: a plain divider, no arrow.
+            Kirigami.Separator {
+                visible: !full.hereDrives && !full.remoteDrives
+                Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
+                Layout.alignment: Qt.AlignVCenter
             }
 
             PlasmaComponents.Label {
+                Layout.fillWidth: true
+                Layout.preferredWidth: 1
+                horizontalAlignment: Text.AlignLeft
                 elide: Text.ElideRight
-                Layout.maximumWidth: Kirigami.Units.gridUnit * 8
-                font: Kirigami.Theme.smallFont
-                opacity: 0.7
-                text: full.focusText
+                font.bold: full.remoteDrives
+                color: full.remoteDrives ? full.drivingColor : Kirigami.Theme.textColor
+                text: full.remoteLabel
             }
+        }
+
+        PlasmaComponents.Label {
+            Layout.fillWidth: true
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.WordWrap
+            opacity: 0.7
+            font: Kirigami.Theme.smallFont
+            text: full.drivingSentence
         }
     }
 
@@ -229,7 +274,7 @@ ColumnLayout {
         visible: full.daemon.running
 
         PlasmaComponents.Label {
-            Kirigami.FormData.label: i18n("Windows host:")
+            Kirigami.FormData.label: i18n("Windows address:")
             text: full.daemon.host.length > 0 ? full.daemon.host : i18n("Not configured")
         }
 
