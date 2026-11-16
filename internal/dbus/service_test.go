@@ -26,6 +26,7 @@ func TestPropsFromSnapshot(t *testing.T) {
 		ConnectedSince: 1756300000,
 		Configured:     true,
 		ControlWindows: true,
+		WindowsScreen:  "4480x1440",
 	}
 	props := PropsFromSnapshot(snap)
 
@@ -37,6 +38,7 @@ func TestPropsFromSnapshot(t *testing.T) {
 		"Direction":      "remote-here",
 		"HasFocus":       true,
 		"ControlWindows": true,
+		"WindowsScreen":  "4480x1440",
 		"ConnectedSince": int64(1756300000),
 		"LastError":      "",
 		"Configured":     true,
@@ -78,6 +80,8 @@ type fakeActions struct {
 	mu           sync.Mutex
 	controlCalls []bool
 	controlErr   error
+	screenCalls  []string
+	screenErr    error
 
 	setKey        string
 	setKeyCalls   int
@@ -111,6 +115,13 @@ func (f *fakeActions) failWith(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.controlErr = err
+}
+
+func (f *fakeActions) SetWindowsScreen(size string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.screenCalls = append(f.screenCalls, size)
+	return f.screenErr
 }
 
 func (f *fakeActions) SetSecurityKey(key string) error {
@@ -355,6 +366,7 @@ func TestIntrospectionListsNewMembers(t *testing.T) {
 	}
 	for _, member := range []string{
 		`name="Direction"`, `name="ControlWindows"`, `name="SetControlWindows"`, `name="HasFocus"`,
+		`name="WindowsScreen"`, `name="SetWindowsScreen"`,
 	} {
 		if !strings.Contains(xml, member) {
 			t.Errorf("introspection lacks %s:\n%s", member, xml)
@@ -403,5 +415,30 @@ func TestDirectionAndControlWindowsOverTheBus(t *testing.T) {
 	a.failWith(errors.New("not configured"))
 	if err := obj.Call(Interface+".SetControlWindows", 0, true).Err; err == nil {
 		t.Error("a failing action came back as success over the bus")
+	}
+}
+
+func TestPropsIncludeWindowsScreen(t *testing.T) {
+	props := PropsFromSnapshot(state.Snapshot{WindowsScreen: "4480x1440"})
+	if got := props["WindowsScreen"].Value(); got != "4480x1440" {
+		t.Errorf("WindowsScreen = %v, want 4480x1440", got)
+	}
+}
+
+func TestSetWindowsScreenCallsAction(t *testing.T) {
+	a := &fakeActions{}
+	s := New(state.NewStore(), a)
+	if err := s.SetWindowsScreen("4480x1440"); err != nil {
+		t.Fatalf("SetWindowsScreen: %v", err)
+	}
+	a.mu.Lock()
+	got := append([]string(nil), a.screenCalls...)
+	a.screenErr = errors.New("bad size")
+	a.mu.Unlock()
+	if len(got) != 1 || got[0] != "4480x1440" {
+		t.Errorf("actions received %v, want [4480x1440]", got)
+	}
+	if err := s.SetWindowsScreen("x"); err == nil || !strings.Contains(err.Error(), "bad size") {
+		t.Errorf("SetWindowsScreen error = %v, want the action's", err)
 	}
 }

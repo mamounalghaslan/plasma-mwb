@@ -759,3 +759,24 @@ func TestMotionFromAWideZoneKeepsBothAxesAtOneSpeed(t *testing.T) {
 		t.Errorf("1000 px: x moved %v units (%v in height terms), y moved %v; want equal", dx, got, dy)
 	}
 }
+
+// The Windows screen's shape can be set (windows_screen). Two monitors side by
+// side, 2560x1440 and 1920x1200, make a 4480x1440 desktop: absolute
+// coordinates span all of it, so 1000 px must cover the same distance there
+// across as down.
+func TestMotionUsesTheConfiguredPeerAspect(t *testing.T) {
+	c, _ := newController()
+	c.Mapper = input.NewMapper(display.Rect{W: 5120, H: 1440}, display.Rect{})
+	c.PeerAspect = 4480.0 / 1440
+	mustNil(t, c.Enter(input.EdgeRight, 0, 0))
+	x0, y0 := c.Position()
+	_, err := c.Motion(1000, 0)
+	mustNil(t, err)
+	_, err = c.Motion(0, 1000)
+	mustNil(t, err)
+	x1, y1 := c.Position()
+	dx, dy := float64(x1-x0), float64(y1-y0)
+	if got := dx * 4480 / 1440; got < dy-2 || got > dy+2 {
+		t.Errorf("1000 px: x moved %v units (%v in height terms), y moved %v; want equal", dx, got, dy)
+	}
+}

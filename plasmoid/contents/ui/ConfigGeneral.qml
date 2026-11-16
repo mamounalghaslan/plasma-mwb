@@ -40,7 +40,9 @@ KCM.SimpleKCM {
     //                    are no cfg_* properties for the other two terms to
     //                    notice, and without this the footer Apply stayed grey
     //                    and the "discard unsaved changes?" prompt never fired.
-    property bool unsavedChanges: configChanged || keyField.text.length > 0
+    property bool unsavedChanges: configChanged || screenChanged || keyField.text.length > 0
+
+    readonly property bool screenChanged: screenField.text.trim() !== daemon.windowsScreen
 
     // An empty name field means "leave the name alone", which is exactly what
     // the daemon does with an empty name in SetConfig. Counting it as a change
@@ -53,9 +55,16 @@ KCM.SimpleKCM {
     // and then closes the dialog unconditionally — anything refused at this
     // point can no longer be explained on screen. So the complaint is live: it
     // appears as soon as the user empties the field, before they reach OK.
-    readonly property string validationError: hostField.text.trim().length === 0
-        ? i18n("Enter the address of the Windows machine.")
-        : ""
+    readonly property string validationError: {
+        if (hostField.text.trim().length === 0) {
+            return i18n("Enter the address of the Windows machine.");
+        }
+        const screen = screenField.text.trim();
+        if (screen.length > 0 && !/^[0-9]+ *[xX×] *[0-9]+$/.test(screen)) {
+            return i18n("Enter the Windows screen size as width x height, like 2560x1440.");
+        }
+        return "";
+    }
 
     // Suppresses the validation message until the user has actually touched the
     // form, so opening the settings on a fresh install is not greeted in red.
@@ -144,6 +153,25 @@ KCM.SimpleKCM {
             text: i18n("When the pointer crosses the shared screen edge, this machine's mouse and keyboard drive Windows. Plasma asks for permission the first time; tick the remember option in that dialog so it is not asked again. Press Meta+Shift+Escape to take the pointer back at any time.")
         }
 
+        // Applied with Apply/OK like the other fields. The daemon cannot
+        // learn it: Mouse Without Borders never says how big the Windows
+        // desktop is, and a wrong shape moves the pointer faster one way.
+        QQC2.TextField {
+            id: screenField
+            Kirigami.FormData.label: i18n("Windows screen size:")
+            placeholderText: i18n("16:9 if empty, e.g. 2560x1440")
+            enabled: daemon.running && daemon.host.length > 0
+            text: daemon.windowsScreen
+            onTextEdited: page.touched = true
+        }
+
+        QQC2.Label {
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 20
+            wrapMode: Text.WordWrap
+            font: Kirigami.Theme.smallFont
+            text: i18n("Width x height of the whole Windows desktop. With two monitors side by side, add their widths and take the taller height: 2560x1440 and 1920x1200 make 4480x1440. Set it if the pointer moves faster across Windows than up and down.")
+        }
+
         Item { Kirigami.FormData.isSection: true }
 
         RowLayout {
@@ -222,6 +250,21 @@ KCM.SimpleKCM {
         }
 
         const key = keyField.text;
+        const onlyScreen = !page.configChanged && key.length === 0;
+        if (page.screenChanged) {
+            daemon.setWindowsScreen(screenField.text.trim(), function() {
+                if (!page) { return; } // see _sendKey
+                if (onlyScreen) {
+                    page.report(i18n("Settings saved."), false);
+                }
+            }, function(err) {
+                if (!page) { return; }
+                page.report(i18n("Could not set the Windows screen size: %1", err), true);
+            });
+            if (onlyScreen) {
+                return;
+            }
+        }
         if (page.configChanged) {
             daemon.setConfig(hostField.text, nameField.text, function() {
                 if (!page) { return; } // see _sendKey

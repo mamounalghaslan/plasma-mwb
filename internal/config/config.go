@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
@@ -41,6 +43,12 @@ type Config struct {
 	// ControlEdge overrides the screen edge that leads to the peer: left,
 	// right, top or bottom. Empty derives it from the peer's machine layout.
 	ControlEdge string `toml:"control_edge,omitempty"`
+	// WindowsScreen is the size of the Windows machine's whole desktop, as
+	// WIDTHxHEIGHT: with two monitors side by side, their widths added and
+	// the taller height. The protocol never says it, and it sets how fast
+	// the pointer moves across Windows relative to down (see PeerAspect).
+	// Empty assumes 16:9.
+	WindowsScreen string `toml:"windows_screen,omitempty"`
 }
 
 // controlEdges are the values control_edge accepts, spelled as input.Edge
@@ -66,6 +74,7 @@ type fileConfig struct {
 	ControlWindows      bool   `toml:"control_windows"`
 	CaptureRestoreToken string `toml:"capture_restore_token"`
 	ControlEdge         string `toml:"control_edge"`
+	WindowsScreen       string `toml:"windows_screen"`
 }
 
 // maxNameLen is how many bytes MWB puts on the wire for a machine name.
@@ -130,6 +139,7 @@ func Load(path string) (*Config, error) {
 		ControlWindows:      fc.ControlWindows,
 		CaptureRestoreToken: fc.CaptureRestoreToken,
 		ControlEdge:         fc.ControlEdge,
+		WindowsScreen:       fc.WindowsScreen,
 	}
 	if cfg.Host == "" {
 		return nil, fmt.Errorf("config: host is required")
@@ -142,6 +152,14 @@ func Load(path string) (*Config, error) {
 		slog.Warn("config: ignoring control_edge while control_windows is off",
 			"control_edge", cfg.ControlEdge, "want", controlEdges)
 	}
+	if cfg.WindowsScreen != "" {
+		if _, _, err := ParseScreenSize(cfg.WindowsScreen); err != nil {
+			// Kept, so a Save leaves the user's file as written; motion
+			// keeps the 16:9 default meanwhile.
+			slog.Warn("config: ignoring windows_screen; assuming 16:9",
+				"windows_screen", cfg.WindowsScreen, "err", err)
+		}
+	}
 	if cfg.Port == 0 {
 		cfg.Port = 15100
 	}
@@ -150,6 +168,41 @@ func Load(path string) (*Config, error) {
 	}
 	cfg.Name = truncateName(cfg.Name)
 	return &cfg, nil
+}
+
+// maxScreenSide bounds each side of a screen size. Windows caps its virtual
+// desktop well below it; anything larger is a typo.
+const maxScreenSide = 32767
+
+// ParseScreenSize reads WIDTHxHEIGHT. Spaces, an upper-case X and the
+// multiplication sign × are accepted, since people type sizes all three ways.
+func ParseScreenSize(s string) (w, h int, err error) {
+	t := strings.ReplaceAll(strings.TrimSpace(s), " ", "")
+	t = strings.NewReplacer("X", "x", "×", "x").Replace(t)
+	ws, hs, ok := strings.Cut(t, "x")
+	if !ok {
+		return 0, 0, fmt.Errorf("screen size %q: want WIDTHxHEIGHT, like 2560x1440", s)
+	}
+	w, errW := strconv.Atoi(ws)
+	h, errH := strconv.Atoi(hs)
+	if errW != nil || errH != nil || w <= 0 || h <= 0 || w > maxScreenSide || h > maxScreenSide {
+		return 0, 0, fmt.Errorf("screen size %q: want two whole numbers from 1 to %d, like 2560x1440", s, maxScreenSide)
+	}
+	return w, h, nil
+}
+
+// PeerAspect is the Windows desktop's width over its height, from
+// WindowsScreen, or 0 when that is unset or unreadable: the Controller then
+// assumes 16:9.
+func (c *Config) PeerAspect() float64 {
+	if c == nil || c.WindowsScreen == "" {
+		return 0
+	}
+	w, h, err := ParseScreenSize(c.WindowsScreen)
+	if err != nil {
+		return 0
+	}
+	return float64(w) / float64(h)
 }
 
 // Save writes the configuration, creating the directory if needed. It never

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,7 +68,11 @@ func newApp(cfgPath string, cfg *config.Config, store *state.Store) *app {
 	// The applet's checkbox reads this property before anything has toggled
 	// it, so it must start out as the saved choice.
 	on := cfg != nil && cfg.ControlWindows
-	store.Update(func(s *state.Snapshot) { s.ControlWindows = on })
+	screen := ""
+	if cfg != nil {
+		screen = cfg.WindowsScreen
+	}
+	store.Update(func(s *state.Snapshot) { s.ControlWindows, s.WindowsScreen = on, screen })
 	return &app{
 		cfgPath: cfgPath,
 		cfg:     cfg,
@@ -447,7 +452,7 @@ func (a *app) captureSettings() captureSettings {
 	if a.cfg == nil {
 		return captureSettings{}
 	}
-	return captureSettings{token: a.cfg.CaptureRestoreToken, edge: a.cfg.ControlEdge}
+	return captureSettings{token: a.cfg.CaptureRestoreToken, edge: a.cfg.ControlEdge, peerAspect: a.cfg.PeerAspect()}
 }
 
 // saveCaptureToken stores the portal's restore token ("" clears it) and
@@ -460,6 +465,37 @@ func (a *app) saveCaptureToken(token string) error {
 	}
 	a.cfg.CaptureRestoreToken = token
 	a.mu.Unlock()
+	return a.persist()
+}
+
+// SetWindowsScreen sets the Windows desktop's size (WIDTHxHEIGHT, or "" for
+// the 16:9 default), applies it to a session in progress at once, and
+// persists it. An unreadable size is refused, so the widget can say why.
+func (a *app) SetWindowsScreen(size string) error {
+	size = strings.TrimSpace(size)
+	if size != "" {
+		if _, _, err := config.ParseScreenSize(size); err != nil {
+			return err
+		}
+	}
+	if a.fake {
+		a.store.Update(func(s *state.Snapshot) { s.WindowsScreen = size })
+		return nil
+	}
+	if a.cfgPath == "" {
+		return fmt.Errorf("no config path: SetWindowsScreen is disabled in --fake mode")
+	}
+	a.mu.Lock()
+	if a.cfg == nil {
+		a.mu.Unlock()
+		return fmt.Errorf("not configured: call SetConfig first")
+	}
+	a.cfg.WindowsScreen = size
+	aspect := a.cfg.PeerAspect()
+	a.mu.Unlock()
+
+	a.captureRunner().setPeerAspect(aspect)
+	a.store.Update(func(s *state.Snapshot) { s.WindowsScreen = size })
 	return a.persist()
 }
 

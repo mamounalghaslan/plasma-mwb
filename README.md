@@ -138,6 +138,7 @@ expose:
 | `target_screen` | Confine the remote pointer to one output (a connector name such as `HDMI-A-1`) instead of the whole desktop. Unset means the whole desktop. |
 | `control_windows` | Set to `true` to let this machine drive the Windows machine: a barrier is armed on the screen edge that leads to it, and pushing the pointer through hands this machine's mouse and keyboard over. Defaults to `false`. Also set by the widget's "Let this machine control the Windows machine" checkbox. Plasma asks for permission the first time; tick the remember option in that dialog so it is not asked again. Meta+Shift+Escape takes the pointer back at any time. Needs Plasma 6.1 or newer on Wayland. |
 | `control_edge` | Which edge leads to Windows: `left`, `right`, `top` or `bottom`. Unset means "work it out from the machine layout Mouse Without Borders shares"; set it if that fails. Any other value does not stop the daemon: it is ignored with a warning in the log while `control_windows` is off, and shown in the widget as a `capture: control_edge` error while it is on. |
+| `windows_screen` | The size of the whole Windows desktop as `WIDTHxHEIGHT`, all its monitors together: two screens side by side, 2560x1440 and 1920x1200, make `4480x1440`. Mouse Without Borders never says it, and the pointer moves at the same speed across and down only when it is right. Unset means 16:9. Also set by the widget's "Windows screen size" field. An unreadable value does not stop the daemon: it is ignored with a warning in the log. |
 | `capture_restore_token` | Written by the daemon after you approve the permission dialog, so it is not shown again. Delete the line to be asked again. |
 
 Never put the security key in this file: `mwbd` **refuses to load** a
@@ -164,6 +165,7 @@ Service `io.github.mamounalghaslan.PlasmaMwb`, path
 | `SetSecurityKey` | `s` | Writes to KWallet. **Write-only — there is no getter, by design** |
 | `ClearSecurityKey` | — | Removes it from the wallet |
 | `SetControlWindows` | `b` | Turns reverse control on or off: persists `control_windows` and starts or stops the capture session. Fails if no host is configured |
+| `SetWindowsScreen` | `s` | Sets the Windows desktop size (`WIDTHxHEIGHT`, or empty for 16:9): persists `windows_screen` and applies it at once. Fails for an unreadable size or if no host is configured |
 | `State` | `s` | `disconnected`, `connecting`, `connected`, `error` |
 | `Configured` | `b` | True when a host **and** a key are both available |
 | `Host`, `MachineName`, `RemoteName` | `s` | |
@@ -171,6 +173,7 @@ Service `io.github.mamounalghaslan.PlasmaMwb`, path
 | `Direction` | `s` | Where input goes: `local` (each machine its own), `remote-here` (Windows drives this machine) or `here-remote` (this machine drives Windows) |
 | `HasFocus` | `b` | **Deprecated**, derived: true exactly when `Direction` is `remote-here`. Kept for one release so an older applet keeps working; use `Direction` |
 | `ControlWindows` | `b` | Mirrors `control_windows` in the config |
+| `WindowsScreen` | `s` | Mirrors `windows_screen` in the config |
 | `LastError` | `s` | Empty when healthy. Reverse-control failures start with `capture:` (permission refused, unknown edge, portal unavailable) |
 
 All properties emit `PropertiesChanged`.

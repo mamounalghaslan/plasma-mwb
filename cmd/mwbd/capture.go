@@ -166,6 +166,8 @@ func dialEIStream(name string) func(ctx context.Context, fd int) (<-chan ei.Even
 type captureSettings struct {
 	token string // capture_restore_token
 	edge  string // control_edge; "" derives it from the layout
+	// peerAspect is windows_screen as width/height; 0 assumes 16:9.
+	peerAspect float64
 }
 
 // capturePeer is the live connection a session drives.
@@ -340,6 +342,19 @@ func (r *captureRunner) shutdown() {
 	case <-r.deps.after(captureShutdownWait):
 		slog.Warn("capture teardown is taking too long; closing the connection anyway")
 	}
+}
+
+// setPeerAspect applies a new windows_screen to the session in progress, if
+// any; later sessions read it from the settings.
+func (r *captureRunner) setPeerAspect(aspect float64) {
+	if r == nil {
+		return
+	}
+	r.h.Do(func() {
+		if r.m.Ctrl != nil {
+			r.m.Ctrl.PeerAspect = aspect
+		}
+	})
 }
 
 // setEnabled follows the control_windows toggle. Turning it off returns once

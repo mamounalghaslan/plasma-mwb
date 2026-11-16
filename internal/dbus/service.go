@@ -28,6 +28,7 @@ type Actions interface {
 	SetSecurityKey(key string) error
 	ClearSecurityKey() error
 	SetControlWindows(on bool) error
+	SetWindowsScreen(size string) error
 }
 
 // PropsFromSnapshot converts a state snapshot into D-Bus property values.
@@ -48,6 +49,7 @@ func PropsFromSnapshot(snap state.Snapshot) map[string]godbus.Variant {
 		"Direction":      godbus.MakeVariant(direction),
 		"HasFocus":       godbus.MakeVariant(direction == state.DirectionRemoteHere),
 		"ControlWindows": godbus.MakeVariant(snap.ControlWindows),
+		"WindowsScreen":  godbus.MakeVariant(snap.WindowsScreen),
 		"ConnectedSince": godbus.MakeVariant(snap.ConnectedSince),
 		"LastError":      godbus.MakeVariant(snap.LastError),
 		"Configured":     godbus.MakeVariant(snap.Configured),
@@ -125,6 +127,15 @@ func (s *Service) ClearSecurityKey() *godbus.Error {
 // and starts or stops the capture session.
 func (s *Service) SetControlWindows(on bool) *godbus.Error {
 	if err := s.actions.SetControlWindows(on); err != nil {
+		return godbus.MakeFailedError(err)
+	}
+	return nil
+}
+
+// SetWindowsScreen sets the Windows desktop's size, WIDTHxHEIGHT ("" for the
+// 16:9 default): it persists it and applies it to the pointer at once.
+func (s *Service) SetWindowsScreen(size string) *godbus.Error {
+	if err := s.actions.SetWindowsScreen(size); err != nil {
 		return godbus.MakeFailedError(err)
 	}
 	return nil

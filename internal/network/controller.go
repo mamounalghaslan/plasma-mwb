@@ -33,12 +33,14 @@ const maxScrollNotches = 50
 // in pixels instead; see smoothV120PerPixel.
 const wheelNotch = 120
 
-// peerAspect is the width/height ratio assumed for the Windows screen. The
-// protocol never says how big the peer's screen is, and absolute coordinates
-// stretch over its full width and height, so without this a wide desktop
-// (32:9) drives a 16:9 peer at half speed horizontally. 16:9 is by far the
-// most common Windows display shape; a 16:9 desktop is unaffected.
-const peerAspect = 16.0 / 9
+// defaultPeerAspect is the width/height ratio assumed for the Windows desktop
+// when windows_screen does not give it (Controller.PeerAspect is 0). The
+// protocol never says how big the peer's desktop is, and absolute
+// coordinates stretch over its full width and height, so a wrong ratio moves
+// the pointer faster one way than the other: a 32:9 desktop here drives a
+// 16:9 peer at half speed across without any correction. 16:9 is by far the
+// most common single Windows display.
+const defaultPeerAspect = 16.0 / 9
 
 // buttonMsg is the WM_* pair and X-button index for one evdev button.
 type buttonMsg struct {
@@ -70,6 +72,9 @@ type Controller struct {
 	Peer   PeerConn
 	Des    uint32       // the peer's machine id
 	Mapper input.Mapper // for delta scaling and the entry point
+	// PeerAspect is the Windows desktop's width over its height, all its
+	// monitors together; 0 means defaultPeerAspect.
+	PeerAspect float64
 
 	// cursor is where the peer's pointer is. The peer only ever gets absolute
 	// coordinates, and every packet carries them, so we track the position
@@ -169,7 +174,11 @@ func (c *Controller) Enter(edge input.Edge, x, y int32) error {
 // leaves the cursor pinned is still sent: it keeps the peer's pointer where we
 // think it is, and the caller decides what a pinned edge means.
 func (c *Controller) Motion(dx, dy float64) (input.Edge, error) {
-	sx, sy := c.Mapper.ScaleDeltaAspect(dx, dy, peerAspect)
+	aspect := c.PeerAspect
+	if aspect <= 0 {
+		aspect = defaultPeerAspect
+	}
+	sx, sy := c.Mapper.ScaleDeltaAspect(dx, dy, aspect)
 	c.cursor.ApplyDelta(sx, sy)
 	err := c.emit(c.mouse(protocol.WM_MOUSEMOVE, 0))
 	return c.cursor.PinnedEdge(), err

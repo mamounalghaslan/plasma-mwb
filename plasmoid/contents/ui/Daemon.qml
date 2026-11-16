@@ -50,6 +50,9 @@ Item {
     // Mirrors control_windows in the daemon's config: whether this machine may
     // take its mouse and keyboard over to the Windows machine.
     readonly property bool controlWindows: { revision; return _read("ControlWindows", false) === true; }
+    // Mirrors windows_screen: the Windows desktop's size as WIDTHxHEIGHT, all
+    // its monitors together. Empty means the daemon assumes 16:9.
+    readonly property string windowsScreen: { revision; return _read("WindowsScreen", ""); }
     // `real`, not `int`: D-Bus signature 'x' is a 64-bit integer, and during the
     // initial bulk property refresh the value arrives as a Plasma::DBus::INT64
     // that QML cannot assign to an int -- it logs "Unable to assign
@@ -135,6 +138,7 @@ Item {
     function disconnect(onOk, onError) { _call("Disconnect", [], onOk, onError); }
     function setConfig(host, name, onOk, onError) { _call("SetConfig", [host, name], onOk, onError); }
     function setControlWindows(on, onOk, onError) { _call("SetControlWindows", [on], onOk, onError); }
+    function setWindowsScreen(size, onOk, onError) { _call("SetWindowsScreen", [size], onOk, onError); }
     function setSecurityKey(key, onOk, onError) { _call("SetSecurityKey", [key], onOk, onError); }
     function clearSecurityKey(onOk, onError) { _call("ClearSecurityKey", [], onOk, onError); }
 

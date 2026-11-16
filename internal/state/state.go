@@ -36,6 +36,8 @@ type Snapshot struct {
 	Direction string
 	// ControlWindows mirrors control_windows in the config.
 	ControlWindows bool
+	// WindowsScreen mirrors windows_screen in the config ("" = 16:9).
+	WindowsScreen  string
 	ConnectedSince int64
 	LastError      string
 	Configured     bool

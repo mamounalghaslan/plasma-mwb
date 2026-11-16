@@ -280,3 +280,72 @@ func TestLoadStillRefusesKeyField(t *testing.T) {
 		t.Fatalf("Load() error = %v, want ErrKeyInFile", err)
 	}
 }
+
+func TestParseScreenSize(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		w, h int
+		ok   bool
+	}{
+		{"4480x1440", 4480, 1440, true},
+		{" 2560 X 1440 ", 2560, 1440, true},
+		{"1920×1200", 1920, 1200, true},
+		{"", 0, 0, false},
+		{"1920", 0, 0, false},
+		{"0x1080", 0, 0, false},
+		{"1920x-5", 0, 0, false},
+		{"axb", 0, 0, false},
+		{"70000x1080", 0, 0, false},
+	} {
+		w, h, err := ParseScreenSize(tc.in)
+		if (err == nil) != tc.ok || w != tc.w || h != tc.h {
+			t.Errorf("ParseScreenSize(%q) = %d, %d, %v; want %d, %d, ok=%v", tc.in, w, h, err, tc.w, tc.h, tc.ok)
+		}
+	}
+}
+
+func TestPeerAspectFromWindowsScreen(t *testing.T) {
+	for _, tc := range []struct {
+		screen string
+		want   float64
+	}{
+		{"4480x1440", 4480.0 / 1440},
+		{"", 0},         // unset: the Controller's 16:9 default
+		{"sideways", 0}, // unusable: the same default, not a crash
+	} {
+		c := &Config{WindowsScreen: tc.screen}
+		if got := c.PeerAspect(); got != tc.want {
+			t.Errorf("PeerAspect() for %q = %v, want %v", tc.screen, got, tc.want)
+		}
+	}
+}
+
+func TestSaveRoundTripsWindowsScreen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := Save(path, &Config{Host: "10.0.0.5", Port: 15100, WindowsScreen: "4480x1440"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WindowsScreen != "4480x1440" {
+		t.Errorf("WindowsScreen = %q after a round trip, want 4480x1440", cfg.WindowsScreen)
+	}
+}
+
+// A bad windows_screen must not stop the daemon from starting: it is warned
+// about, and motion keeps the 16:9 default.
+func TestLoadWarnsAboutBadWindowsScreen(t *testing.T) {
+	logs := captureLog(t)
+	cfg, err := Load(writeConfig(t, "host = \"10.0.0.5\"\nwindows_screen = \"wide\"\n"))
+	if err != nil {
+		t.Fatalf("Load() error = %v, want the bad windows_screen ignored", err)
+	}
+	if cfg.WindowsScreen != "wide" {
+		t.Errorf("WindowsScreen = %q, want the file's value kept", cfg.WindowsScreen)
+	}
+	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "windows_screen") {
+		t.Errorf("log = %q, want a warning naming windows_screen", logs.String())
+	}
+}

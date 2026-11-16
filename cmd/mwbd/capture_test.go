@@ -1736,3 +1736,46 @@ func TestTokenApprovedDuringShutdownIsSaved(t *testing.T) {
 		t.Error("the unused session was not closed")
 	}
 }
+
+// windows_screen reaches the Controller of a new session, and a change made
+// from the widget reaches the live one, is published and is persisted.
+func TestWindowsScreenReachesTheController(t *testing.T) {
+	s := newFakeSession(hdLeft)
+	x := newHarness(t, &config.Config{ControlWindows: true, ControlEdge: "right", WindowsScreen: "2560x1440"}, s)
+	if got := x.store.Get().WindowsScreen; got != "2560x1440" {
+		t.Errorf("WindowsScreen published at startup = %q, want 2560x1440", got)
+	}
+	x.connect()
+	x.waitCalls(s, "Enable", 1)
+	aspect := func() float64 {
+		var v float64
+		x.h.Do(func() { v = x.m.Ctrl.PeerAspect })
+		return v
+	}
+	if got := aspect(); got != 2560.0/1440 {
+		t.Errorf("PeerAspect of the new session = %v, want %v", got, 2560.0/1440)
+	}
+
+	if err := x.app.SetWindowsScreen("4480x1440"); err != nil {
+		t.Fatal(err)
+	}
+	if got := aspect(); got != 4480.0/1440 {
+		t.Errorf("PeerAspect after SetWindowsScreen = %v, want %v", got, 4480.0/1440)
+	}
+	if got := x.store.Get().WindowsScreen; got != "4480x1440" {
+		t.Errorf("WindowsScreen published = %q, want 4480x1440", got)
+	}
+	if got := x.app.cfg.WindowsScreen; got != "4480x1440" {
+		t.Errorf("config WindowsScreen = %q, want 4480x1440", got)
+	}
+
+	if err := x.app.SetWindowsScreen("wide"); err == nil {
+		t.Error("SetWindowsScreen accepted an unreadable size")
+	}
+	if err := x.app.SetWindowsScreen(""); err != nil {
+		t.Errorf("SetWindowsScreen(\"\") = %v, want the 16:9 default back", err)
+	}
+	if got := aspect(); got != 0 {
+		t.Errorf("PeerAspect after clearing = %v, want 0 (the default)", got)
+	}
+}
