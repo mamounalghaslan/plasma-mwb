@@ -105,6 +105,12 @@ or newer on Wayland.
   connection; Plasma 6.7 and later can.
 - **Escape hatch.** Press Meta+Shift+Escape to take the pointer back at any
   time.
+- **Notification.** Each time the pointer crosses to Windows, a "Mouse Without
+  Borders" notification says which machine you are controlling and reminds you
+  of the escape shortcut. `make install` turns off the portal's own "KDE
+  Portal Integration" popup for input capture, which said the same thing less
+  clearly; that setting covers every app that uses input capture, and
+  `make uninstall` turns it back on.
 - **Key repeat.** A key held down repeats on Windows after 600 ms, 25 times a
   second (Plasma's default timing; the daemon generates the repeats, as
   Windows does not repeat injected keys). Shift, Ctrl, Alt, Meta, Caps Lock and

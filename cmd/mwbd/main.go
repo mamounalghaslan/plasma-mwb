@@ -19,6 +19,7 @@ import (
 	"github.com/mamounalghaslan/plasma-mwb/internal/display"
 	"github.com/mamounalghaslan/plasma-mwb/internal/input"
 	"github.com/mamounalghaslan/plasma-mwb/internal/network"
+	"github.com/mamounalghaslan/plasma-mwb/internal/notify"
 	"github.com/mamounalghaslan/plasma-mwb/internal/secrets"
 	"github.com/mamounalghaslan/plasma-mwb/internal/state"
 	"github.com/mamounalghaslan/plasma-mwb/internal/supervisor"
@@ -156,6 +157,10 @@ func run() error {
 		return fmt.Errorf("export D-Bus service (is mwbd already running?): %w", err)
 	}
 	slog.Info("D-Bus service exported", "name", mwbdbus.ServiceName)
+
+	// Our own "you are driving Windows" notification, in place of the
+	// portal's generic one.
+	go notify.Watch(ctx, store, notify.Bus{Conn: busConn})
 
 	if *fake {
 		runFake(ctx, store)
