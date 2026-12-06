@@ -76,7 +76,14 @@ func newApp(cfgPath string, cfg *config.Config, store *state.Store) *app {
 	if cfg != nil {
 		screen = cfg.WindowsScreen
 	}
-	store.Update(func(s *state.Snapshot) { s.ControlWindows, s.WindowsScreen = on, screen })
+	// The keep-awake settings are seeded here too, with the default interval
+	// when there is no config (first run, --fake), so the property is never 0.
+	awake := awakeSettingsFrom(cfg)
+	store.Update(func(s *state.Snapshot) {
+		s.ControlWindows, s.WindowsScreen = on, screen
+		s.KeepAwake, s.KeepAwakeMatchLock = awake.Enabled, awake.MatchLock
+		s.KeepAwakeMinutes = uint32(awake.Minutes)
+	})
 	return &app{
 		cfgPath: cfgPath,
 		cfg:     cfg,
@@ -374,7 +381,7 @@ func (a *app) SetConfig(host, name string) error {
 		// back to the edge heuristic. First run is exactly this path -- no
 		// config.toml, then the widget sends host with the name field as the
 		// daemon reported it.
-		a.cfg = &config.Config{Port: 15100, Name: config.DefaultName()}
+		a.cfg = &config.Config{Port: 15100, Name: config.DefaultName(), KeepAwakeMinutes: config.DefaultKeepAwakeMinutes}
 	}
 	a.cfg.Host = host
 	if name != "" {
@@ -460,14 +467,22 @@ func (a *app) awakeRunner() *awakeRunner {
 func (a *app) awakeSettings() awakeSettings {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.cfg == nil {
-		return awakeSettings{}
+	return awakeSettingsFrom(a.cfg)
+}
+
+// awakeSettingsFrom reads the keep-awake settings from cfg, which may be nil.
+// The interval is never outside MinKeepAwakeMinutes to MaxKeepAwakeMinutes: a
+// config that was not read from a file (first run) has none, and gets the
+// default.
+func awakeSettingsFrom(cfg *config.Config) awakeSettings {
+	if cfg == nil {
+		return awakeSettings{Minutes: config.DefaultKeepAwakeMinutes}
 	}
-	return awakeSettings{
-		Enabled:   a.cfg.KeepWindowsAwake,
-		MatchLock: a.cfg.KeepAwakeMatchLock,
-		Minutes:   a.cfg.KeepAwakeMinutes,
+	minutes := cfg.KeepAwakeMinutes
+	if minutes < config.MinKeepAwakeMinutes || minutes > config.MaxKeepAwakeMinutes {
+		minutes = config.DefaultKeepAwakeMinutes
 	}
+	return awakeSettings{Enabled: cfg.KeepWindowsAwake, MatchLock: cfg.KeepAwakeMatchLock, Minutes: minutes}
 }
 
 func (a *app) captureRunner() *captureRunner {

@@ -129,9 +129,6 @@ func run() error {
 		store.Update(func(s *state.Snapshot) {
 			s.Host = cfg.Host
 			s.MachineName = cfg.Name
-			s.KeepAwake = cfg.KeepWindowsAwake
-			s.KeepAwakeMatchLock = cfg.KeepAwakeMatchLock
-			s.KeepAwakeMinutes = uint32(cfg.KeepAwakeMinutes)
 		})
 	}
 

@@ -539,6 +539,53 @@ func TestSetKeepAwakeFakeModeOnlyPublishes(t *testing.T) {
 	}
 }
 
+// With no config (first run, --fake) the published interval is the default,
+// not 0, and so is the runner's.
+func TestKeepAwakeMinutesDefaultsWithoutAConfig(t *testing.T) {
+	store := state.NewStore()
+	a := newApp("", nil, store)
+	a.fake = true
+	if got := store.Get().KeepAwakeMinutes; got != config.DefaultKeepAwakeMinutes {
+		t.Errorf("published KeepAwakeMinutes = %d with no config, want %d", got, config.DefaultKeepAwakeMinutes)
+	}
+	if got := a.awakeSettings().Minutes; got != config.DefaultKeepAwakeMinutes {
+		t.Errorf("awakeSettings().Minutes = %d with no config, want %d", got, config.DefaultKeepAwakeMinutes)
+	}
+}
+
+// First run: SetConfig builds the config itself, so it must carry the default
+// interval that Load would have filled in.
+func TestSetConfigOnAFreshConfigKeepsTheKeepAwakeDefault(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	store := state.NewStore()
+	a := newApp(path, nil, store)
+	if err := a.SetConfig("192.168.1.10", ""); err != nil {
+		t.Fatalf("SetConfig: %v", err)
+	}
+	if got := a.awakeSettings().Minutes; got != config.DefaultKeepAwakeMinutes {
+		t.Errorf("awakeSettings().Minutes = %d after first-run SetConfig, want %d", got, config.DefaultKeepAwakeMinutes)
+	}
+	if got := store.Get().KeepAwakeMinutes; got != config.DefaultKeepAwakeMinutes {
+		t.Errorf("published KeepAwakeMinutes = %d, want %d", got, config.DefaultKeepAwakeMinutes)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.KeepAwakeMinutes != config.DefaultKeepAwakeMinutes {
+		t.Errorf("persisted minutes = %d, want %d", cfg.KeepAwakeMinutes, config.DefaultKeepAwakeMinutes)
+	}
+}
+
+// A config that was not read from a file can carry no interval; the runner
+// still gets one in range.
+func TestAwakeSettingsNeverReturnsAnOutOfRangeInterval(t *testing.T) {
+	a := newApp("", &config.Config{Host: "h"}, state.NewStore())
+	if got := a.awakeSettings().Minutes; got != config.DefaultKeepAwakeMinutes {
+		t.Errorf("Minutes = %d for a config without one, want %d", got, config.DefaultKeepAwakeMinutes)
+	}
+}
+
 func TestFakeTimelineShowsKeepingAwakeWhileRemoteHere(t *testing.T) {
 	store := state.NewStore()
 	seen := false
