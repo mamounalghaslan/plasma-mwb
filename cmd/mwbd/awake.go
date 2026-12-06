@@ -95,6 +95,7 @@ type awakeRunner struct {
 	threshold time.Duration
 	idleErr   string
 	lockErr   string
+	idleUp    bool // idle detection works: Started since the last failure
 	eligible  bool
 	watch     *awakeWatch
 
@@ -172,6 +173,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 func (r *awakeRunner) connected(p awakePeer) {
 	r.do(func() {
 		r.peer = &p
+		r.eligible = false // a new peer gets an Awake at once
 		r.evaluate()
 	})
 }
@@ -297,9 +299,15 @@ func (r *awakeRunner) onIdle(ev idle.Event) {
 		r.act.started(ev.At)
 		r.watch.idleOK.Store(true)
 		r.idleErr = ""
+		if !r.idleUp {
+			slog.Info("keep awake: idle detection available")
+			r.idleUp = true
+		}
 	case idle.Idled:
+		slog.Debug("keep awake: input", "event", ev.Kind)
 		r.act.idled(ev.At)
 	case idle.Resumed:
+		slog.Debug("keep awake: input", "event", ev.Kind)
 		r.act.resumed(ev.At)
 	}
 	r.evaluate()
@@ -311,6 +319,9 @@ func (r *awakeRunner) onLock(locked bool) {
 		// a gap in the lock state the screen may have been locked.
 		r.act.unlocked(r.deps.now())
 	}
+	if r.lockErr != "" {
+		slog.Info("keep awake: screen lock state available")
+	}
 	r.locked, r.lockKnown, r.lockGap = locked, true, false
 	r.lockErr = ""
 	r.watch.lockOK.Store(true)
@@ -320,11 +331,19 @@ func (r *awakeRunner) onLock(locked bool) {
 func (r *awakeRunner) onWatchErr(e awakeWatchErr) {
 	if e.lock {
 		r.lockKnown, r.locked, r.lockGap = false, false, true
+		if r.lockErr == "" {
+			slog.Info("keep awake: screen lock state lost", "err", e.err)
+		}
 		r.lockErr = awakeLockLostMsg
 		slog.Debug("keep awake: lock watcher failed", "err", e.err)
 	} else {
 		r.act.lost()
-		r.idleErr = idleErrorMessage(e.err)
+		msg := idleErrorMessage(e.err)
+		if msg != r.idleErr {
+			// Once per transition, not per retry.
+			slog.Info("keep awake: idle detection lost", "reason", msg, "err", e.err)
+		}
+		r.idleErr, r.idleUp = msg, false
 		slog.Debug("keep awake: idle watcher failed", "err", e.err)
 	}
 	r.evaluate()
@@ -348,14 +367,16 @@ func (r *awakeRunner) apply(s awakeSettings) {
 	r.settings = s
 	switch {
 	case s.Enabled && (!was || r.watch == nil):
+		slog.Info("keep awake: on")
 		r.startWatch()
 	case !s.Enabled && was:
+		slog.Info("keep awake: off")
 		r.stopWatch()
 	}
 	if !s.Enabled {
 		r.act.lost()
 		r.lockKnown, r.locked, r.lockGap = false, false, false
-		r.idleErr, r.lockErr = "", ""
+		r.idleErr, r.lockErr, r.idleUp = "", "", false
 	}
 	r.updateThreshold()
 	r.evaluate()
@@ -459,7 +480,9 @@ func (r *awakeRunner) send() {
 	if err := network.SendAwake(r.peer.conn, r.peer.id, r.peer.name); err != nil {
 		// The connection is going down; the receive loop reports it.
 		slog.Debug("keep awake: Awake send failed", "err", err)
+		return
 	}
+	slog.Debug("keep awake: Awake sent")
 }
 
 func (r *awakeRunner) publish() {

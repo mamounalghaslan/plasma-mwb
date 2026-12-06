@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -456,6 +458,7 @@ func TestAwakeReportsNoSession(t *testing.T) {
 }
 
 func TestAwakeReportsLockStateError(t *testing.T) {
+	logs := captureDebugSlog(t)
 	h := newAwakeHarness(t, oneMinute)
 	_, lc := h.eligible()
 	lc.ret <- errors.New("dbus: no such service")
@@ -472,6 +475,12 @@ func TestAwakeReportsLockStateError(t *testing.T) {
 	h.wantKeeping(false)
 	h.advance(7 * time.Second)
 	h.wantKeeping(true)
+	if n := logCount(logs, "level=INFO", "keep awake: screen lock state lost"); n != 1 {
+		t.Errorf("%d lock-state-lost lines, want 1", n)
+	}
+	if n := logCount(logs, "level=INFO", "keep awake: screen lock state available"); n != 1 {
+		t.Errorf("%d lock-state-available lines, want 1", n)
+	}
 }
 
 func TestAwakeSendFailureIsQuiet(t *testing.T) {
@@ -573,4 +582,78 @@ func TestAwakeRunnerNilIsSafe(t *testing.T) {
 	r.connected(awakePeer{})
 	r.disconnected()
 	r.shutdown()
+}
+
+func TestAwakeNewPeerGetsAwakeAtOnce(t *testing.T) {
+	h := newAwakeHarness(t, oneMinute)
+	h.eligible()
+	next := &awakeSender{}
+	h.r.connected(awakePeer{conn: next, id: 42, name: "fedora"})
+	if got := next.count(); got != 1 {
+		t.Fatalf("new peer got %d Awake packets on connect, want 1", got)
+	}
+	h.wantSends(1) // nothing more to the old one
+}
+
+// captureDebugSlog routes slog, Debug included, to a buffer for one test.
+func captureDebugSlog(t *testing.T) *lockedBuffer {
+	t.Helper()
+	b := &lockedBuffer{}
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(b, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return b
+}
+
+// logCount counts the log lines containing all of parts.
+func logCount(logs *lockedBuffer, parts ...string) int {
+	n := 0
+	for _, line := range strings.Split(logs.String(), "\n") {
+		all := line != ""
+		for _, p := range parts {
+			all = all && strings.Contains(line, p)
+		}
+		if all {
+			n++
+		}
+	}
+	return n
+}
+
+func TestAwakeLogsTransitions(t *testing.T) {
+	logs := captureDebugSlog(t)
+	h := newAwakeHarness(t, oneMinute)
+	ic, _ := h.eligible()
+	h.advance(23 * time.Second) // tick
+	h.idleEvent(ic, idle.Idled)
+	h.idleEvent(ic, idle.Resumed)
+	h.settle()
+
+	ic.ret <- fmt.Errorf("idle: read: %w", io.EOF)
+	<-h.sleeps
+	ic = nextCall(t, h.idleCalls)
+	ic.ret <- fmt.Errorf("idle: read: %w", io.EOF) // the retry fails too
+	<-h.sleeps
+	ic = nextCall(t, h.idleCalls)
+	h.idleEvent(ic, idle.Started)
+	h.r.setSettings(awakeSettings{Minutes: 1})
+	h.settle()
+
+	for _, tc := range []struct {
+		parts []string
+		want  int
+	}{
+		{[]string{"level=INFO", "keep awake: on"}, 1},
+		{[]string{"level=INFO", "keep awake: off"}, 1},
+		{[]string{"level=DEBUG", "keep awake: Awake sent"}, 2},
+		{[]string{"level=DEBUG", "keep awake: input", "Idled"}, 1},
+		{[]string{"level=DEBUG", "keep awake: input", "Resumed"}, 1},
+		{[]string{"level=INFO", "keep awake: idle detection available"}, 2},
+		{[]string{"level=INFO", "keep awake: idle detection lost"}, 1},
+		{[]string{"level=DEBUG", "keep awake: idle watcher failed"}, 2},
+	} {
+		if got := logCount(logs, tc.parts...); got != tc.want {
+			t.Errorf("%d log lines with %q, want %d\n%s", got, tc.parts, tc.want, logs.String())
+		}
+	}
 }
