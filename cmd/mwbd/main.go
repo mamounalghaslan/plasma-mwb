@@ -22,7 +22,6 @@ import (
 	"github.com/mamounalghaslan/plasma-mwb/internal/notify"
 	"github.com/mamounalghaslan/plasma-mwb/internal/secrets"
 	"github.com/mamounalghaslan/plasma-mwb/internal/state"
-	"github.com/mamounalghaslan/plasma-mwb/internal/supervisor"
 )
 
 // securityKey resolves the MWB security key.
@@ -307,7 +306,7 @@ func closeMessage(err error) string {
 
 // connectLoop keeps the daemon connected while enabled, backing off on failure.
 func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
-	backoff := supervisor.NewBackoff()
+	retry := newDialRetry()
 
 	// shutdown() also latches "closed", so a dial that completes after
 	// cancellation is closed on arrival rather than adopted.
@@ -317,7 +316,7 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 		// Connect() is specified to reset the backoff. It runs on the D-Bus
 		// goroutine, so it hands the request over through a flag.
 		if a.resetBackoff.CompareAndSwap(true, false) {
-			backoff.Reset()
+			retry.reset()
 		}
 
 		cfg, enabled, gen := a.snapshot()
@@ -328,32 +327,42 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 			continue
 		}
 
-		// Re-sample before dialling so a reconnect always starts from current
-		// geometry. watchDisplays covers changes that happen while a connection
-		// is already up; this covers the gap after a long outage, before the
-		// watcher's next tick.
-		if m, err := detectMapper(ctx, cfg.TargetScreen); err != nil {
-			// A transient kscreen-doctor failure must not kill the daemon;
-			// the previous geometry is still the best guess we have.
-			slog.Warn("display re-detect failed; keeping previous geometry", "err", err)
-		} else {
-			handler.SetMapper(m)
-		}
-
 		addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.MessagePort())
-		a.store.Update(func(s *state.Snapshot) {
-			s.Phase = state.Connecting
-			s.Host = cfg.Host
-			// LastError is deliberately NOT cleared here. Against a peer that
-			// is switched off the loop cycles error -> connecting -> error
-			// forever, and clearing would blank the applet tooltip on every
-			// pass. It is cleared on a successful connect instead.
-		})
-		slog.Info("connecting", "addr", addr)
+
+		// While the host keeps refusing (Windows is locked), the loop redials
+		// every second. Those redials leave the published state as it is, so
+		// the widget does not flip between connecting and error each second,
+		// and they skip the re-detect: watchDisplays keeps the geometry
+		// current meanwhile.
+		if retry.quiet(addr) {
+			slog.Debug("connecting", "addr", addr)
+		} else {
+			// Re-sample before dialling so a reconnect always starts from
+			// current geometry. watchDisplays covers changes that happen while
+			// a connection is already up; this covers the gap after a long
+			// outage, before the watcher's next tick.
+			if m, err := detectMapper(ctx, cfg.TargetScreen); err != nil {
+				// A transient kscreen-doctor failure must not kill the daemon;
+				// the previous geometry is still the best guess we have.
+				slog.Warn("display re-detect failed; keeping previous geometry", "err", err)
+			} else {
+				handler.SetMapper(m)
+			}
+
+			a.store.Update(func(s *state.Snapshot) {
+				s.Phase = state.Connecting
+				s.Host = cfg.Host
+				// LastError is deliberately NOT cleared here. Against a peer
+				// that is switched off the loop cycles error -> connecting ->
+				// error forever, and clearing would blank the applet tooltip on
+				// every pass. It is cleared on a successful connect instead.
+			})
+			slog.Info("connecting", "addr", addr)
+		}
 
 		key, keyErr := securityKey(cfg)
 		if keyErr != nil {
-			d := backoff.Next()
+			d := retry.next()
 			slog.Error("security key unavailable", "err", keyErr, "retry_in", d)
 			a.store.Update(func(s *state.Snapshot) {
 				s.Phase = state.Errored
@@ -369,8 +378,16 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 
 		conn, err := network.Connect(addr, key, localName(cfg), 10*time.Second)
 		if err != nil {
-			d := backoff.Next()
-			slog.Error("connection failed", "err", err, "retry_in", d)
+			d, quiet := retry.failed(addr, err)
+			switch {
+			case quiet:
+				slog.Debug("connection failed", "err", err, "retry_in", d)
+			case isRefused(err):
+				slog.Error("connection failed; retrying every second while it refuses",
+					"err", err, "hint", "Mouse Without Borders closes its port while Windows is locked")
+			default:
+				slog.Error("connection failed", "err", err, "retry_in", d)
+			}
 			a.store.Update(func(s *state.Snapshot) {
 				s.Phase = state.Errored
 				s.LastError = err.Error()
@@ -406,7 +423,7 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 		// the assignment needs no lock.
 		handler.LocalName = conn.LocalName
 
-		backoff.Reset()
+		retry.reset()
 		a.store.Update(func(s *state.Snapshot) {
 			s.Phase = state.Connected
 			s.RemoteName = conn.RemoteName
@@ -463,7 +480,7 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 			s.ConnectedSince = 0
 		})
 
-		if !a.sleep(ctx, backoff.Next()) {
+		if !a.sleep(ctx, retry.next()) {
 			return
 		}
 	}

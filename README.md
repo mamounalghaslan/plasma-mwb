@@ -240,6 +240,12 @@ Needs a Wayland session on Plasma 6.1 or newer.
 Windows and the machine must be reachable. Remember the port offset: with the
 default `port = 15100`, the daemon dials **15101**.
 
+**The link drops whenever Windows locks.** Mouse Without Borders closes its
+port while Windows is locked, so the daemon sees "connection refused". It
+redials every second while the port refuses, and logs only the first refusal,
+so the link comes back within about a second of unlocking. Other failures (an
+unreachable host, a timeout) still back off, up to 30 seconds.
+
 **"no security key set".** Set it in the widget's settings. If you set
 `MWB_SECURITY_KEY` instead, note it overrides the wallet.
 
