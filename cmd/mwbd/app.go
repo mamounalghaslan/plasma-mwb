@@ -137,6 +137,8 @@ func (a *app) shutdown() {
 func (a *app) closeOnCancel(ctx context.Context) {
 	<-ctx.Done()
 	a.captureRunner().shutdown()
+	// Keep-awake sends nothing after this returns, and its watchers are gone.
+	a.awakeRunner().shutdown()
 	a.shutdown()
 }
 

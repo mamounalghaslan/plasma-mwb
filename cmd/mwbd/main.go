@@ -223,6 +223,11 @@ func run() error {
 	handler.OnMatrix = runner.matrixChanged
 	a.setCapture(runner)
 
+	// Keep-awake: keeps a Windows peer from locking while this machine is in
+	// use. It idles until enabled, and stops the watchers it started on
+	// shutdown (closeOnCancel).
+	a.setAwake(newAwakeRunner(ctx, store, realAwakeDeps(), a.awakeSettings()))
+
 	// Watch for monitors appearing or disappearing while a connection is up.
 	// connectLoop re-detects before every dial, but heartbeats now keep links
 	// alive indefinitely, so a dial may not happen for hours — long enough for
@@ -438,12 +443,16 @@ func connectLoop(ctx context.Context, a *app, handler *network.Handler) {
 		capRunner.connected(capturePeer{
 			conn: conn, local: conn.LocalName, remote: conn.RemoteName, remoteID: conn.RemoteMachineID(),
 		})
+		awRunner := a.awakeRunner()
+		awRunner.connected(awakePeer{conn: conn, id: conn.MachineID, name: conn.LocalName})
 
 		loopErr := network.ReceiveLoop(conn, handler)
 		// ReceiveLoop has already reset the Machine (OnPeerLost); this
 		// drains what the session still had queued and closes it, and
 		// returns only once it is gone, so the next connection starts clean.
 		capRunner.disconnected()
+		// No Awake goes out on the dead connection from here on.
+		awRunner.disconnected()
 		_ = conn.Close()
 		a.setConn(nil) // the daemon may be shutting down; the bool is moot here
 

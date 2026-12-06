@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -156,6 +157,39 @@ func newAwakeRunner(ctx context.Context, store *state.Store, deps awakeDeps, s a
 		r.run(s)
 	}()
 	return r
+}
+
+// realAwakeDeps is the awakeDeps the daemon runs with: the Wayland idle
+// notifier, the ScreenSaver D-Bus service, Plasma's lock settings and the
+// real clock.
+func realAwakeDeps() awakeDeps {
+	return awakeDeps{
+		watchIdle: watchWaylandIdle,
+		watchLock: watchScreenLock,
+		readLock:  func() (localLock, error) { return readLocalLock(lockConfigPath()) },
+		now:       time.Now,
+		newTicker: func(d time.Duration) (<-chan time.Time, func()) {
+			t := time.NewTicker(d)
+			return t.C, t.Stop
+		},
+		after: time.After,
+		sleep: sleepCtx,
+	}
+}
+
+// watchWaylandIdle dials the compositor and runs idle.Watch on the
+// connection, which it owns and closes.
+func watchWaylandIdle(ctx context.Context, out chan<- idle.Event) error {
+	path, err := idle.SocketPath()
+	if err != nil {
+		return err
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", path)
+	if err != nil {
+		return err
+	}
+	return idle.Watch(ctx, conn, probeTimeout, out)
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {

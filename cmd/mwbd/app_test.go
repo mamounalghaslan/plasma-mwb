@@ -2,12 +2,17 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/config"
+	"github.com/mamounalghaslan/plasma-mwb/internal/idle"
 	"github.com/mamounalghaslan/plasma-mwb/internal/network"
 	"github.com/mamounalghaslan/plasma-mwb/internal/state"
 )
@@ -635,5 +640,75 @@ func TestFakeTimelineCyclesThroughTheDirections(t *testing.T) {
 		if e != fakeCaptureErrors[i] {
 			t.Errorf("lap %d capture error = %q, want %q", i, e, fakeCaptureErrors[i])
 		}
+	}
+}
+
+// Shutdown stops the keep-awake runner, and waits for its watchers to be
+// gone, before the ByeBye goes out and the connection closes.
+func TestShutdownStopsAwakeBeforeByeBye(t *testing.T) {
+	var (
+		mu  sync.Mutex
+		log []string
+	)
+	note := func(s string) {
+		mu.Lock()
+		defer mu.Unlock()
+		log = append(log, s)
+	}
+	peer := &fakePeer{mirror: func(s string) { note(s) }}
+	started := make(chan struct{})
+	stopping := make(chan struct{})
+	release := make(chan struct{})
+	deps := awakeDeps{
+		watchIdle: func(ctx context.Context, _ chan<- idle.Event) error {
+			close(started)
+			<-ctx.Done()
+			close(stopping)
+			<-release // a watcher that is slow to wind down
+			note("watcher stopped")
+			return nil
+		},
+		watchLock: func(ctx context.Context, _ chan<- bool) error {
+			<-ctx.Done()
+			return nil
+		},
+		readLock: func() (localLock, error) { return localLock{}, nil },
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := state.NewStore()
+	a := newApp("", nil, store)
+	a.setAwake(newAwakeRunner(ctx, store, deps, awakeSettings{Enabled: true, Minutes: 1}))
+	if !a.setConn(peer) {
+		t.Fatal("setConn refused the connection")
+	}
+	<-started
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.closeOnCancel(ctx)
+	}()
+	cancel()
+	<-stopping
+	time.Sleep(50 * time.Millisecond)
+	if o := peer.order(); len(o) != 0 {
+		t.Fatalf("peer saw %v while a watcher was still running", o)
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not finish")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"watcher stopped", "ByeBye"}; !slices.Equal(log, want) {
+		t.Errorf("order = %v, want %v", log, want)
+	}
+	if o := peer.order(); !slices.Equal(o, []string{"ByeBye", "close"}) {
+		t.Errorf("peer saw %v, want ByeBye then close", o)
 	}
 }
