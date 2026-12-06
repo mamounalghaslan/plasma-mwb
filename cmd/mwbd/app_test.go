@@ -462,6 +462,99 @@ func TestSetControlWindowsInFakeModeOnlyFlipsTheSnapshot(t *testing.T) {
 	}
 }
 
+func TestSetKeepAwakeRejectsBadMinutes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	store := state.NewStore()
+	a := newApp(path, &config.Config{Host: "h", Name: "n"}, store)
+	for _, m := range []uint32{0, 61} {
+		err := a.SetKeepAwake(true, false, m)
+		if err == nil || !strings.Contains(err.Error(), "1 to 60") {
+			t.Errorf("SetKeepAwake(minutes=%d) error = %v, want one mentioning 1 to 60", m, err)
+		}
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Error("config written for rejected minutes")
+	}
+	if store.Get().KeepAwake {
+		t.Error("KeepAwake published for rejected minutes")
+	}
+	if a.cfg.KeepWindowsAwake {
+		t.Error("config changed for rejected minutes")
+	}
+}
+
+func TestSetKeepAwakeRefusedWithoutAConfig(t *testing.T) {
+	a := newApp(filepath.Join(t.TempDir(), "config.toml"), nil, state.NewStore())
+	if err := a.SetKeepAwake(true, false, 1); err == nil {
+		t.Error("SetKeepAwake succeeded with no config")
+	}
+	b := newApp("", &config.Config{Host: "h"}, state.NewStore())
+	if err := b.SetKeepAwake(true, false, 1); err == nil {
+		t.Error("SetKeepAwake succeeded with nowhere to persist")
+	}
+}
+
+func TestSetKeepAwakePersistsAndPublishes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	store := state.NewStore()
+	a := newApp(path, &config.Config{Host: "h", Name: "n"}, store)
+
+	if err := a.SetKeepAwake(true, false, 3); err != nil {
+		t.Fatalf("SetKeepAwake: %v", err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.KeepWindowsAwake || cfg.KeepAwakeMinutes != 3 || cfg.KeepAwakeMatchLock {
+		t.Errorf("persisted config = %+v, want keep awake on, 3 minutes, match lock off", cfg)
+	}
+	snap := store.Get()
+	if !snap.KeepAwake || snap.KeepAwakeMinutes != 3 || snap.KeepAwakeMatchLock {
+		t.Errorf("snapshot = %+v, want keep awake on, 3 minutes, match lock off", snap)
+	}
+	if got := a.awakeSettings(); got != (awakeSettings{Enabled: true, Minutes: 3}) {
+		t.Errorf("awakeSettings = %+v", got)
+	}
+	if snap.LastError != "" || snap.Phase != state.Disconnected {
+		t.Errorf("SetKeepAwake touched LastError/Phase: %+v", snap)
+	}
+}
+
+func TestSetKeepAwakeFakeModeOnlyPublishes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	store := state.NewStore()
+	a := newApp(path, nil, store)
+	a.fake = true
+
+	if err := a.SetKeepAwake(true, true, 9); err != nil {
+		t.Fatalf("SetKeepAwake in --fake mode: %v", err)
+	}
+	snap := store.Get()
+	if !snap.KeepAwake || !snap.KeepAwakeMatchLock || snap.KeepAwakeMinutes != 9 {
+		t.Errorf("snapshot = %+v, want the call's values", snap)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Error("config file written in --fake mode")
+	}
+}
+
+func TestFakeTimelineShowsKeepingAwakeWhileRemoteHere(t *testing.T) {
+	store := state.NewStore()
+	seen := false
+	for _, step := range fakeTimeline() {
+		store.Update(step)
+		snap := store.Get()
+		if want := snap.Direction == state.DirectionRemoteHere; snap.KeepingAwake != want {
+			t.Fatalf("KeepingAwake = %v with Direction %q, want %v", snap.KeepingAwake, snap.Direction, want)
+		}
+		seen = seen || snap.KeepingAwake
+	}
+	if !seen {
+		t.Error("KeepingAwake never set during the lap")
+	}
+}
+
 // The --fake lap shows all three directions in the order the applet is
 // checked against, a reverse-control error, and a return to local.
 func TestFakeTimelineCyclesThroughTheDirections(t *testing.T) {

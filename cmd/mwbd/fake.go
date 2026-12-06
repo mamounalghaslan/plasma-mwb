@@ -40,8 +40,14 @@ func fakeTimeline() []func(*state.Snapshot) {
 			s.RemoteName = "DESKTOP-FAKE"
 			s.ConnectedSince = time.Now().Unix()
 		},
-		func(s *state.Snapshot) { s.Direction = state.DirectionRemoteHere },
-		func(s *state.Snapshot) { s.Direction = state.DirectionLocal },
+		func(s *state.Snapshot) {
+			s.Direction = state.DirectionRemoteHere
+			s.KeepingAwake = true
+		},
+		func(s *state.Snapshot) {
+			s.Direction = state.DirectionLocal
+			s.KeepingAwake = false
+		},
 		func(s *state.Snapshot) { s.Direction = state.DirectionHereRemote },
 		func(s *state.Snapshot) {
 			s.Direction = state.DirectionLocal

@@ -45,6 +45,10 @@ type app struct {
 	// run() has built it. Guarded by mu: D-Bus calls can arrive first.
 	capture *captureRunner
 
+	// awake is the keep-Windows-awake runner, nil in --fake mode and until
+	// run() has built it. Guarded by mu, like capture.
+	awake *awakeRunner
+
 	// fake is set before the service is exported and never changes: in --fake
 	// mode there is no config file and no capture runner.
 	fake bool
@@ -439,6 +443,33 @@ func (a *app) setCapture(r *captureRunner) {
 	a.mu.Unlock()
 }
 
+// setAwake installs the keep-awake runner.
+func (a *app) setAwake(r *awakeRunner) {
+	a.mu.Lock()
+	a.awake = r
+	a.mu.Unlock()
+}
+
+func (a *app) awakeRunner() *awakeRunner {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.awake
+}
+
+// awakeSettings is the keep-awake runner's view of the config.
+func (a *app) awakeSettings() awakeSettings {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cfg == nil {
+		return awakeSettings{}
+	}
+	return awakeSettings{
+		Enabled:   a.cfg.KeepWindowsAwake,
+		MatchLock: a.cfg.KeepAwakeMatchLock,
+		Minutes:   a.cfg.KeepAwakeMinutes,
+	}
+}
+
 func (a *app) captureRunner() *captureRunner {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -524,5 +555,42 @@ func (a *app) SetControlWindows(on bool) error {
 
 	a.captureRunner().setEnabled(on)
 	a.store.Update(func(s *state.Snapshot) { s.ControlWindows = on })
+	return a.persist()
+}
+
+// SetKeepAwake turns keep-Windows-awake on or off, sets whether it follows
+// this machine's lock timeout, and sets the nudge interval, then persists
+// them. The interval must be MinKeepAwakeMinutes to MaxKeepAwakeMinutes.
+//
+// In --fake mode only the published properties change: nothing is written.
+func (a *app) SetKeepAwake(enabled, matchLock bool, minutes uint32) error {
+	if minutes < config.MinKeepAwakeMinutes || minutes > config.MaxKeepAwakeMinutes {
+		return fmt.Errorf("keep-awake interval must be %d to %d minutes, got %d",
+			config.MinKeepAwakeMinutes, config.MaxKeepAwakeMinutes, minutes)
+	}
+	publish := func() {
+		a.store.Update(func(s *state.Snapshot) {
+			s.KeepAwake, s.KeepAwakeMatchLock, s.KeepAwakeMinutes = enabled, matchLock, minutes
+		})
+	}
+	if a.fake {
+		publish()
+		return nil
+	}
+	if a.cfgPath == "" {
+		return fmt.Errorf("no config path: SetKeepAwake is disabled in --fake mode")
+	}
+	a.mu.Lock()
+	if a.cfg == nil {
+		a.mu.Unlock()
+		return fmt.Errorf("not configured: call SetConfig first")
+	}
+	a.cfg.KeepWindowsAwake = enabled
+	a.cfg.KeepAwakeMatchLock = matchLock
+	a.cfg.KeepAwakeMinutes = int(minutes)
+	a.mu.Unlock()
+
+	a.awakeRunner().setSettings(awakeSettings{Enabled: enabled, MatchLock: matchLock, Minutes: int(minutes)})
+	publish()
 	return a.persist()
 }

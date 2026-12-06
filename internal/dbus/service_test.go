@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +28,13 @@ func TestPropsFromSnapshot(t *testing.T) {
 		Configured:     true,
 		ControlWindows: true,
 		WindowsScreen:  "4480x1440",
+
+		KeepAwake:          true,
+		KeepAwakeMatchLock: true,
+		KeepAwakeMinutes:   5,
+		LocalLockMinutes:   10,
+		KeepingAwake:       true,
+		KeepAwakeError:     "no activity",
 	}
 	props := PropsFromSnapshot(snap)
 
@@ -42,6 +50,13 @@ func TestPropsFromSnapshot(t *testing.T) {
 		"ConnectedSince": int64(1756300000),
 		"LastError":      "",
 		"Configured":     true,
+
+		"KeepAwake":          true,
+		"KeepAwakeMatchLock": true,
+		"KeepAwakeMinutes":   uint32(5),
+		"LocalLockMinutes":   uint32(10),
+		"KeepingAwake":       true,
+		"KeepAwakeError":     "no activity",
 	}
 	if len(props) != len(want) {
 		t.Fatalf("got %d properties, want %d", len(props), len(want))
@@ -67,6 +82,17 @@ func TestPropsUseVariantTypes(t *testing.T) {
 		t.Error("ConnectedSince must marshal as int64 (D-Bus 'x')")
 	}
 	var _ godbus.Variant = props["State"]
+	for _, name := range []string{"KeepAwakeMinutes", "LocalLockMinutes"} {
+		if got := props[name].Signature().String(); got != "u" {
+			t.Errorf("%s signature = %q, want u", name, got)
+		}
+	}
+	if got := props["KeepingAwake"].Signature().String(); got != "b" {
+		t.Errorf("KeepingAwake signature = %q, want b", got)
+	}
+	if got := props["KeepAwakeError"].Signature().String(); got != "s" {
+		t.Errorf("KeepAwakeError signature = %q, want s", got)
+	}
 }
 
 // fakeActions records what the service asks the app to do.
@@ -82,6 +108,8 @@ type fakeActions struct {
 	controlErr   error
 	screenCalls  []string
 	screenErr    error
+	awakeCalls   []awakeCall
+	awakeErr     error
 
 	setKey        string
 	setKeyCalls   int
@@ -122,6 +150,18 @@ func (f *fakeActions) SetWindowsScreen(size string) error {
 	defer f.mu.Unlock()
 	f.screenCalls = append(f.screenCalls, size)
 	return f.screenErr
+}
+
+type awakeCall struct {
+	enabled, matchLock bool
+	minutes            uint32
+}
+
+func (f *fakeActions) SetKeepAwake(enabled, matchLock bool, minutes uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.awakeCalls = append(f.awakeCalls, awakeCall{enabled, matchLock, minutes})
+	return f.awakeErr
 }
 
 func (f *fakeActions) SetSecurityKey(key string) error {
@@ -367,6 +407,7 @@ func TestIntrospectionListsNewMembers(t *testing.T) {
 	for _, member := range []string{
 		`name="Direction"`, `name="ControlWindows"`, `name="SetControlWindows"`, `name="HasFocus"`,
 		`name="WindowsScreen"`, `name="SetWindowsScreen"`,
+		`name="SetKeepAwake"`, `name="KeepAwakeMinutes"`, `name="KeepingAwake"`,
 	} {
 		if !strings.Contains(xml, member) {
 			t.Errorf("introspection lacks %s:\n%s", member, xml)
@@ -440,5 +481,21 @@ func TestSetWindowsScreenCallsAction(t *testing.T) {
 	}
 	if err := s.SetWindowsScreen("x"); err == nil || !strings.Contains(err.Error(), "bad size") {
 		t.Errorf("SetWindowsScreen error = %v, want the action's", err)
+	}
+}
+
+func TestSetKeepAwakeReachesTheActions(t *testing.T) {
+	f := &fakeActions{}
+	s := New(state.NewStore(), f)
+	if err := s.SetKeepAwake(true, true, 7); err != nil {
+		t.Fatalf("SetKeepAwake: %v", err)
+	}
+	want := []awakeCall{{true, true, 7}}
+	if !reflect.DeepEqual(f.awakeCalls, want) {
+		t.Errorf("actions saw %v, want %v", f.awakeCalls, want)
+	}
+	f.awakeErr = errors.New("minutes out of range")
+	if err := s.SetKeepAwake(true, false, 0); err == nil || !strings.Contains(err.Error(), "out of range") {
+		t.Errorf("SetKeepAwake error = %v, want the action's", err)
 	}
 }

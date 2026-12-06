@@ -41,6 +41,21 @@ type Snapshot struct {
 	ConnectedSince int64
 	LastError      string
 	Configured     bool
+
+	// KeepAwake, KeepAwakeMatchLock and KeepAwakeMinutes mirror
+	// keep_windows_awake, keep_awake_match_lock and keep_awake_minutes in the
+	// config.
+	KeepAwake          bool
+	KeepAwakeMatchLock bool
+	KeepAwakeMinutes   uint32
+	// LocalLockMinutes is Plasma's auto-lock timeout, 0 when it will not
+	// auto-lock.
+	LocalLockMinutes uint32
+	// KeepingAwake is true while the daemon is sending keep-awake input.
+	KeepingAwake bool
+	// KeepAwakeError says why keep-awake cannot work right now, "" when it
+	// can. It is separate from LastError, which belongs to the connection.
+	KeepAwakeError string
 }
 
 // Store holds the current Snapshot and notifies subscribers on change.
