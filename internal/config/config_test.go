@@ -349,3 +349,60 @@ func TestLoadWarnsAboutBadWindowsScreen(t *testing.T) {
 		t.Errorf("log = %q, want a warning naming windows_screen", logs.String())
 	}
 }
+
+func TestKeepAwakeDefaults(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "host = \"w\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.KeepWindowsAwake || cfg.KeepAwakeMatchLock {
+		t.Error("keep-awake must default off")
+	}
+	if cfg.KeepAwakeMinutes != DefaultKeepAwakeMinutes {
+		t.Errorf("minutes = %d, want %d", cfg.KeepAwakeMinutes, DefaultKeepAwakeMinutes)
+	}
+}
+
+func TestKeepAwakeRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	in := &Config{Host: "w", Port: 15100, KeepWindowsAwake: true, KeepAwakeMinutes: 7, KeepAwakeMatchLock: true}
+	if err := Save(path, in); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.KeepWindowsAwake || cfg.KeepAwakeMinutes != 7 || !cfg.KeepAwakeMatchLock {
+		t.Errorf("round trip = %v, %d, %v; want true, 7, true",
+			cfg.KeepWindowsAwake, cfg.KeepAwakeMinutes, cfg.KeepAwakeMatchLock)
+	}
+}
+
+func TestKeepAwakeMinutesClamped(t *testing.T) {
+	captureLog(t) // the out-of-range cases warn; keep that out of the test output
+	for in, want := range map[string]int{"0": 1, "-3": 1, "500": 60, "61": 60, "60": 60, "1": 1} {
+		cfg, err := Load(writeConfig(t, "host = \"w\"\nkeep_awake_minutes = "+in+"\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.KeepAwakeMinutes != want {
+			t.Errorf("%s -> %d, want %d", in, cfg.KeepAwakeMinutes, want)
+		}
+	}
+}
+
+// Only an out-of-range value is worth a warning: 0 and absent both mean the
+// default.
+func TestKeepAwakeMinutesWarnsOnlyWhenOutOfRange(t *testing.T) {
+	for in, warns := range map[string]bool{"0": false, "5": false, "500": true, "-3": true} {
+		logs := captureLog(t)
+		if _, err := Load(writeConfig(t, "host = \"w\"\nkeep_awake_minutes = "+in+"\n")); err != nil {
+			t.Fatal(err)
+		}
+		got := strings.Contains(logs.String(), "level=WARN") && strings.Contains(logs.String(), "keep_awake_minutes")
+		if got != warns {
+			t.Errorf("%s: warned = %v, want %v (log %q)", in, got, warns, logs.String())
+		}
+	}
+}

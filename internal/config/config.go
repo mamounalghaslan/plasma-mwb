@@ -49,7 +49,27 @@ type Config struct {
 	// the pointer moves across Windows relative to down (see PeerAspect).
 	// Empty assumes 16:9.
 	WindowsScreen string `toml:"windows_screen,omitempty"`
+
+	// KeepWindowsAwake sends the peer a periodic Awake packet while this
+	// machine is in use, so Windows does not lock under an active user. Off
+	// by default.
+	KeepWindowsAwake bool `toml:"keep_windows_awake"`
+	// KeepAwakeMinutes is how long this machine may be idle before keep-awake
+	// stops sending, from MinKeepAwakeMinutes to MaxKeepAwakeMinutes. Load
+	// fills in DefaultKeepAwakeMinutes when unset.
+	KeepAwakeMinutes int `toml:"keep_awake_minutes,omitempty"`
+	// KeepAwakeMatchLock uses Plasma's own screen lock timeout as the idle
+	// threshold instead of KeepAwakeMinutes (which applies when automatic
+	// lock is off).
+	KeepAwakeMatchLock bool `toml:"keep_awake_match_lock"`
 }
+
+// Bounds and default for keep_awake_minutes.
+const (
+	MinKeepAwakeMinutes     = 1
+	MaxKeepAwakeMinutes     = 60
+	DefaultKeepAwakeMinutes = 1
+)
 
 // controlEdges are the values control_edge accepts, spelled as input.Edge
 // prints them. Load does not reject anything else: see the check there.
@@ -75,6 +95,10 @@ type fileConfig struct {
 	CaptureRestoreToken string `toml:"capture_restore_token"`
 	ControlEdge         string `toml:"control_edge"`
 	WindowsScreen       string `toml:"windows_screen"`
+
+	KeepWindowsAwake   bool `toml:"keep_windows_awake"`
+	KeepAwakeMinutes   int  `toml:"keep_awake_minutes"`
+	KeepAwakeMatchLock bool `toml:"keep_awake_match_lock"`
 }
 
 // maxNameLen is how many bytes MWB puts on the wire for a machine name.
@@ -140,6 +164,18 @@ func Load(path string) (*Config, error) {
 		CaptureRestoreToken: fc.CaptureRestoreToken,
 		ControlEdge:         fc.ControlEdge,
 		WindowsScreen:       fc.WindowsScreen,
+
+		KeepWindowsAwake:   fc.KeepWindowsAwake,
+		KeepAwakeMinutes:   fc.KeepAwakeMinutes,
+		KeepAwakeMatchLock: fc.KeepAwakeMatchLock,
+	}
+	if cfg.KeepAwakeMinutes == 0 {
+		// Absent and 0 read the same: the default, with nothing to warn about.
+		cfg.KeepAwakeMinutes = DefaultKeepAwakeMinutes
+	} else if clamped := min(max(cfg.KeepAwakeMinutes, MinKeepAwakeMinutes), MaxKeepAwakeMinutes); clamped != cfg.KeepAwakeMinutes {
+		slog.Warn("config: keep_awake_minutes out of range; clamped",
+			"value", cfg.KeepAwakeMinutes, "using", clamped)
+		cfg.KeepAwakeMinutes = clamped
 	}
 	if cfg.Host == "" {
 		return nil, fmt.Errorf("config: host is required")

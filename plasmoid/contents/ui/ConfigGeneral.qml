@@ -26,7 +26,28 @@ KCM.SimpleKCM {
         function onControlWindowsChanged() {
             controlBox.checked = daemon.controlWindows;
         }
+        // Same reasoning for the keep-awake controls: a click breaks the
+        // binding, and these put them back on the daemon's values.
+        function onKeepAwakeChanged() {
+            keepBox.checked = daemon.keepAwake;
+        }
+        function onKeepAwakeMatchLockChanged() {
+            matchBox.checked = daemon.keepAwakeMatchLock;
+        }
+        function onKeepAwakeMinutesChanged() {
+            page.minutes = daemon.keepAwakeMinutes;
+        }
     }
+
+    // The user's own idle-minutes choice, as the daemon holds it. Kept apart
+    // from what the spin box shows: with "match this machine's screen lock"
+    // ticked the box shows Plasma's lock timeout, but the user's value is still
+    // what gets sent, so unticking it brings their number back.
+    property int minutes: daemon.keepAwakeMinutes
+
+    // Whether the lock timeout, not the user's number, is what takes effect.
+    readonly property bool matchLocked: matchBox.checked && daemon.localLockMinutes > 0
+    readonly property bool keepAwakeAvailable: daemon.running && daemon.host.length > 0
 
     // The two hooks Plasma's config dialog looks for on the current page, both
     // read out of AppletConfiguration.qml:
@@ -153,6 +174,94 @@ KCM.SimpleKCM {
             text: i18n("When the pointer crosses the shared screen edge, this machine's mouse and keyboard drive Windows. Plasma asks for permission the first time; tick the remember option in that dialog so it is not asked again. Press Meta+Shift+Escape to take the pointer back at any time.")
         }
 
+        Item { Kirigami.FormData.isSection: true }
+
+        // Applied the moment it is toggled, like the reverse-control box above
+        // and for the same reasons: it is a switch, nothing is stored in the
+        // applet, and the controls follow the daemon's properties. Every change
+        // sends all three values together, because SetKeepAwake takes them as
+        // one setting.
+        QQC2.CheckBox {
+            id: keepBox
+            Kirigami.FormData.label: i18n("Keep awake:")
+            text: i18n("Keep the Windows machine awake while I'm using this machine")
+            // The daemon refuses the setting with no host to put it in.
+            enabled: page.keepAwakeAvailable
+            checked: daemon.keepAwake
+            onToggled: page.sendKeepAwake(keepBox.checked, matchBox.checked, page.minutes)
+        }
+
+        // Shown whether or not the box is ticked on this page: it is the
+        // daemon's own account of why keeping awake is not working.
+        QQC2.Label {
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 20
+            wrapMode: Text.WordWrap
+            visible: daemon.keepAwake && daemon.keepAwakeError.length > 0
+            color: Kirigami.Theme.negativeTextColor
+            text: daemon.keepAwakeError
+        }
+
+        RowLayout {
+            enabled: page.keepAwakeAvailable && keepBox.checked
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.Label {
+                text: i18n("Stop after this machine is idle for")
+            }
+
+            QQC2.SpinBox {
+                id: minutesBox
+                from: 1
+                to: page.matchLocked ? Math.max(60, daemon.localLockMinutes) : 60
+                editable: true
+                // The lock timeout is not the user's to change here.
+                enabled: !page.matchLocked
+                value: page.matchLocked ? daemon.localLockMinutes : page.minutes
+                onValueModified: {
+                    page.minutes = value;
+                    // Editing replaced the binding; the box must keep
+                    // following the lock setting when Match is toggled.
+                    minutesBox.value = Qt.binding(function() {
+                        return page.matchLocked ? daemon.localLockMinutes : page.minutes;
+                    });
+                    page.sendKeepAwake(keepBox.checked, matchBox.checked, page.minutes);
+                }
+            }
+
+            QQC2.Label {
+                text: i18n("min")
+            }
+
+            QQC2.Label {
+                visible: page.matchLocked
+                font: Kirigami.Theme.smallFont
+                text: i18n("(from this machine's lock settings)")
+            }
+        }
+
+        QQC2.CheckBox {
+            id: matchBox
+            text: i18n("Match this machine's screen lock")
+            enabled: page.keepAwakeAvailable && keepBox.checked
+            checked: daemon.keepAwakeMatchLock
+            onToggled: page.sendKeepAwake(keepBox.checked, matchBox.checked, page.minutes)
+        }
+
+        QQC2.Label {
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 20
+            wrapMode: Text.WordWrap
+            font: Kirigami.Theme.smallFont
+            visible: matchBox.checked && daemon.localLockMinutes === 0
+            text: i18n("This machine never locks by itself; using %1 min.", page.minutes)
+        }
+
+        QQC2.Label {
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 20
+            wrapMode: Text.WordWrap
+            font: Kirigami.Theme.smallFont
+            text: i18n("Sends the same keep-awake signal Mouse Without Borders uses between Windows machines. Windows still locks once you have been away for this long, or as soon as this machine locks.")
+        }
+
         // Applied with Apply/OK like the other fields. The daemon cannot
         // learn it: Mouse Without Borders never says how big the Windows
         // desktop is, and a wrong shape moves the pointer faster one way.
@@ -218,6 +327,21 @@ KCM.SimpleKCM {
             // was last sent.
             text: page.showValidation ? page.validationError : page.status
         }
+    }
+
+    // One call for the whole keep-awake setting. On a refusal the controls are
+    // put back on the daemon's values, which is what it still holds.
+    function sendKeepAwake(enabled, matchLock, minutes) {
+        daemon.setKeepAwake(enabled, matchLock, Math.min(60, Math.max(1, minutes)), function() {
+            if (!page) { return; } // see _sendKey
+            page.report("", false);
+        }, function(err) {
+            if (!page) { return; }
+            keepBox.checked = Qt.binding(function() { return daemon.keepAwake; });
+            matchBox.checked = Qt.binding(function() { return daemon.keepAwakeMatchLock; });
+            page.minutes = Qt.binding(function() { return daemon.keepAwakeMinutes; });
+            page.report(i18n("Could not change keep-awake: %1", err), true);
+        });
     }
 
     function report(text, isError) {

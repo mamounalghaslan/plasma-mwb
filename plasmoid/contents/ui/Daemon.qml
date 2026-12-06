@@ -63,6 +63,18 @@ Item {
     readonly property string lastError: { revision; return _read("LastError", ""); }
     readonly property bool configured: { revision; return _read("Configured", false) === true; }
 
+    // Keep-awake: the daemon's three settings, what Plasma's own automatic
+    // lock is set to, and the live status. The minute counts are D-Bus 'u'
+    // and may arrive wrapped like INT64 above, so Number() coerces them; an
+    // `int` property holds any value in range (1-60, or 0 for "never locks").
+    readonly property bool keepAwake: { revision; return _read("KeepAwake", false) === true; }
+    readonly property bool keepAwakeMatchLock: { revision; return _read("KeepAwakeMatchLock", false) === true; }
+    readonly property int keepAwakeMinutes: { revision; return Number(_read("KeepAwakeMinutes", 0)); }
+    // 0 means Plasma's automatic screen lock is off.
+    readonly property int localLockMinutes: { revision; return Number(_read("LocalLockMinutes", 0)); }
+    readonly property bool keepingAwake: { revision; return _read("KeepingAwake", false) === true; }
+    readonly property string keepAwakeError: { revision; return _read("KeepAwakeError", ""); }
+
     // The `running` guard belongs here, not on one property: DBus.Properties
     // keeps its last-read map when the name owner vanishes, so without it every
     // property below would go on reporting whatever the dead daemon last said.
@@ -139,6 +151,11 @@ Item {
     function setConfig(host, name, onOk, onError) { _call("SetConfig", [host, name], onOk, onError); }
     function setControlWindows(on, onOk, onError) { _call("SetControlWindows", [on], onOk, onError); }
     function setWindowsScreen(size, onOk, onError) { _call("SetWindowsScreen", [size], onOk, onError); }
+    // The third argument must be a D-Bus uint32: a plain JS number goes out as
+    // a double, and the daemon rejects the call (signature 'bbu').
+    function setKeepAwake(enabled, matchLock, minutes, onOk, onError) {
+        _call("SetKeepAwake", [enabled, matchLock, new DBus.uint32(minutes)], onOk, onError);
+    }
     function setSecurityKey(key, onOk, onError) { _call("SetSecurityKey", [key], onOk, onError); }
     function clearSecurityKey(onOk, onError) { _call("ClearSecurityKey", [], onOk, onError); }
 

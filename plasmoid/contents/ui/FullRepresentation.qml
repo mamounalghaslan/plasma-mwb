@@ -245,6 +245,17 @@ ColumnLayout {
         }
     }
 
+    // Only while the daemon is actually sending keep-awake signals.
+    PlasmaComponents.Label {
+        Layout.fillWidth: true
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.WordWrap
+        visible: full.daemon.running && full.daemon.keepingAwake
+        opacity: 0.7
+        font: Kirigami.Theme.smallFont
+        text: i18n("Keeping %1 awake", full.remoteLabel)
+    }
+
     // A styled banner rather than red body text: an error is a different kind
     // of thing from a label, and it should not read as one.
     Kirigami.InlineMessage {
@@ -257,6 +268,16 @@ ColumnLayout {
                 ? full.daemon.lastError + "\n" + hint
                 : full.daemon.lastError;
         }
+    }
+
+    // Shown whatever the connection state: a failure here is why the Windows
+    // machine may lock, and it is not one of lastError's reverse-control kind.
+    Kirigami.InlineMessage {
+        Layout.fillWidth: true
+        visible: full.daemon.running && full.daemon.keepAwake
+            && full.daemon.keepAwakeError.length > 0
+        type: Kirigami.MessageType.Warning
+        text: full.daemon.keepAwakeError
     }
 
     Kirigami.InlineMessage {

@@ -29,6 +29,7 @@ type Actions interface {
 	ClearSecurityKey() error
 	SetControlWindows(on bool) error
 	SetWindowsScreen(size string) error
+	SetKeepAwake(enabled, matchLock bool, minutes uint32) error
 }
 
 // PropsFromSnapshot converts a state snapshot into D-Bus property values.
@@ -53,6 +54,13 @@ func PropsFromSnapshot(snap state.Snapshot) map[string]godbus.Variant {
 		"ConnectedSince": godbus.MakeVariant(snap.ConnectedSince),
 		"LastError":      godbus.MakeVariant(snap.LastError),
 		"Configured":     godbus.MakeVariant(snap.Configured),
+
+		"KeepAwake":          godbus.MakeVariant(snap.KeepAwake),
+		"KeepAwakeMatchLock": godbus.MakeVariant(snap.KeepAwakeMatchLock),
+		"KeepAwakeMinutes":   godbus.MakeVariant(snap.KeepAwakeMinutes),
+		"LocalLockMinutes":   godbus.MakeVariant(snap.LocalLockMinutes),
+		"KeepingAwake":       godbus.MakeVariant(snap.KeepingAwake),
+		"KeepAwakeError":     godbus.MakeVariant(snap.KeepAwakeError),
 	}
 }
 
@@ -136,6 +144,16 @@ func (s *Service) SetControlWindows(on bool) *godbus.Error {
 // 16:9 default): it persists it and applies it to the pointer at once.
 func (s *Service) SetWindowsScreen(size string) *godbus.Error {
 	if err := s.actions.SetWindowsScreen(size); err != nil {
+		return godbus.MakeFailedError(err)
+	}
+	return nil
+}
+
+// SetKeepAwake turns the keep-Windows-awake feature on or off, sets whether it
+// follows this machine's lock timeout, and sets the idle time in minutes
+// (1 to 60): it persists the choice and applies it at once.
+func (s *Service) SetKeepAwake(enabled, matchLock bool, minutes uint32) *godbus.Error {
+	if err := s.actions.SetKeepAwake(enabled, matchLock, minutes); err != nil {
 		return godbus.MakeFailedError(err)
 	}
 	return nil

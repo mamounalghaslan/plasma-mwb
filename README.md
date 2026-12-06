@@ -125,6 +125,48 @@ or newer on Wayland.
   permission was refused (allow it, or turn the option off), the edge is
   unknown (set `control_edge` in `config.toml`), or the portal is missing.
 
+### Keeping Windows unlocked
+
+A company-managed Windows machine often locks after a few minutes without
+input, and while it is locked Mouse Without Borders closes its port, so the
+link drops until someone unlocks it. Windows only sees its own keyboard and
+mouse, not the ones you are using here. To change that, open the widget's
+settings and tick **Keep the Windows machine awake while I'm using this
+machine**. It takes effect at once
+and is remembered across restarts. It is off by default.
+
+With it on, while you are using this machine's own keyboard and mouse and the
+Windows machine is connected, the daemon sends Mouse Without Borders `Awake`
+packets to it every 30 seconds, which resets Windows' idle timer. The popup
+shows "Keeping *name* awake" while they are going out.
+
+- **Idle time.** Sending stops once this machine's keyboard and mouse have been
+  idle for the time in **Stop after this machine is idle for** (1 to 60
+  minutes, default 1). Windows then locks on its own schedule. Only real
+  keyboard and mouse input counts: video playback and other idle inhibitors do
+  not.
+- **Match.** Tick **Match this machine's screen lock** to use Plasma's own lock
+  timeout instead (System Settings, Screen Locking), followed live. The minutes
+  box then shows that value and is disabled; unticking brings back your own
+  number. If Plasma's automatic lock is off there is nothing to match, so your
+  minutes apply and the widget says "This machine never locks by itself; using
+  N min."
+- **Locking.** Sending stops the moment this machine locks, automatically or
+  with Meta+L, and does not resume until you have unlocked and used the
+  keyboard or mouse again. Typing the password does not count.
+- **Starting.** Use has to be seen before anything is sent, so after starting
+  the daemon, after KWin restarts, or after unlocking, the first `Awake` goes
+  out up to about 6 seconds after your first input. If the idle state cannot
+  be read, nothing is sent.
+- **Requirements.** A Wayland session whose compositor supports
+  `ext_idle_notifier_v1` version 2 (KWin on Plasma 6 does). If it does not, the
+  widget says so under the checkbox and in the popup; see Troubleshooting.
+
+This replicates what Mouse Without Borders itself does between Windows
+machines ("Block screen saver on other machines"). It keeps that machine from
+locking while someone is working at this one, so use it only where that is acceptable to the
+Windows machine's owner and any policy that applies to it.
+
 The icon stays in the panel even when disconnected, deliberately: the one
 control that matters when the link is down is the one you cannot click on a
 hidden icon. Set the tray entry to "Hidden" if you'd rather it collapse.
@@ -145,6 +187,9 @@ expose:
 | `control_windows` | Set to `true` to let this machine drive the Windows machine: a barrier is armed on the screen edge that leads to it, and pushing the pointer through hands this machine's mouse and keyboard over. Defaults to `false`. Also set by the widget's "Let this machine control the Windows machine" checkbox. Plasma asks for permission the first time; tick the remember option in that dialog so it is not asked again. Meta+Shift+Escape takes the pointer back at any time. Needs Plasma 6.1 or newer on Wayland. |
 | `control_edge` | Which edge leads to Windows: `left`, `right`, `top` or `bottom`. Unset means "work it out from the machine layout Mouse Without Borders shares"; set it if that fails. Any other value does not stop the daemon: it is ignored with a warning in the log while `control_windows` is off, and shown in the widget as a `capture: control_edge` error while it is on. |
 | `windows_screen` | The size of the whole Windows desktop as `WIDTHxHEIGHT`, all its monitors together: two screens side by side, 2560x1440 and 1920x1200, make `4480x1440`. Mouse Without Borders never says it, and the pointer moves at the same speed across and down only when it is right. Unset means 16:9. Also set by the widget's "Windows screen size" field. An unreadable value does not stop the daemon: it is ignored with a warning in the log. |
+| `keep_windows_awake` | Set to `true` to send the Windows machine `Awake` packets every 30 seconds while you are using this machine, so it does not lock. See Keeping Windows unlocked. Defaults to `false`. Also set by the widget's "Keep the Windows machine awake while I'm using this machine" checkbox. |
+| `keep_awake_minutes` | How long this machine may be idle before sending stops, from `1` to `60`; default `1`. A value outside that range does not stop the daemon: it is clamped, with a warning in the log. Also set by the widget. |
+| `keep_awake_match_lock` | Set to `true` to use Plasma's own screen lock timeout (from `kscreenlockerrc`) instead of `keep_awake_minutes`. If Plasma's automatic lock is off, `keep_awake_minutes` applies. Defaults to `false`. Also set by the widget's "Match this machine's screen lock" checkbox. |
 | `capture_restore_token` | Written by the daemon after you approve the permission dialog, so it is not shown again. Delete the line to be asked again. |
 
 Never put the security key in this file: `mwbd` **refuses to load** a
@@ -172,6 +217,7 @@ Service `io.github.mamounalghaslan.PlasmaMwb`, path
 | `ClearSecurityKey` | — | Removes it from the wallet |
 | `SetControlWindows` | `b` | Turns reverse control on or off: persists `control_windows` and starts or stops the capture session. Fails if no host is configured |
 | `SetWindowsScreen` | `s` | Sets the Windows desktop size (`WIDTHxHEIGHT`, or empty for 16:9): persists `windows_screen` and applies it at once. Fails for an unreadable size or if no host is configured |
+| `SetKeepAwake` | `bbu` | enabled, match lock, minutes (1 to 60). Persists all three together and applies them at once. Fails for minutes outside 1 to 60 or if no host is configured |
 | `State` | `s` | `disconnected`, `connecting`, `connected`, `error` |
 | `Configured` | `b` | True when a host **and** a key are both available |
 | `Host`, `MachineName`, `RemoteName` | `s` | |
@@ -181,6 +227,11 @@ Service `io.github.mamounalghaslan.PlasmaMwb`, path
 | `ControlWindows` | `b` | Mirrors `control_windows` in the config |
 | `WindowsScreen` | `s` | Mirrors `windows_screen` in the config |
 | `LastError` | `s` | Empty when healthy. Reverse-control failures start with `capture:` (permission refused, unknown edge, portal unavailable) |
+| `KeepAwake`, `KeepAwakeMatchLock` | `b` | Mirror `keep_windows_awake` and `keep_awake_match_lock` in the config |
+| `KeepAwakeMinutes` | `u` | Mirrors `keep_awake_minutes` in the config |
+| `LocalLockMinutes` | `u` | Plasma's screen lock timeout in minutes; `0` when automatic lock is off |
+| `KeepingAwake` | `b` | True while `Awake` packets are actually being sent |
+| `KeepAwakeError` | `s` | Empty when healthy. Why keeping awake cannot work (see Troubleshooting). Separate from `LastError`, which connection events overwrite. Cleared when the feature is turned off |
 
 All properties emit `PropertiesChanged`.
 
@@ -303,6 +354,41 @@ start the capture while a mouse button is held; this is a compositor issue,
 fixed in later KWin. The daemon never replays that press on Windows, and
 releases any button Windows saw pressed when the pointer comes back, but the
 drag on this side is KWin's to end. Click once to drop it, or update KWin.
+
+### Keeping Windows unlocked
+
+These appear in the widget under the checkbox and in the popup while the
+feature is on, and in `KeepAwakeError`. Nothing is sent to Windows while one is
+showing, so it will lock normally.
+
+**"no Wayland session found (WAYLAND_DISPLAY is not set)".** The daemon cannot
+see the desktop's Wayland socket. Check that the systemd user service has
+`WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR` in its environment
+(`systemctl --user show-environment`), and restart it after logging in to the
+session.
+
+**"this desktop does not report idle time (needs ext_idle_notifier_v1 version
+2)".** The compositor does not offer that protocol at version 2 or later, so the
+daemon cannot tell whether you are at the keyboard. KWin on Plasma 6 does;
+`wayland-info | grep ext_idle` shows what yours offers. Other compositors and
+X11 sessions are not supported.
+
+**"lost the connection to the compositor; retrying".** The Wayland connection
+dropped, usually because KWin restarted. The daemon retries (every 30 seconds at
+the slowest) and the message clears once it is back; input has to be seen again
+before sending resumes.
+
+**"cannot read the screen lock state; retrying".** The daemon could not reach
+`org.freedesktop.ScreenSaver` on the session bus. It will not send while it
+cannot tell whether this machine is locked, and retries until it can.
+
+**Windows still locks.** Check the popup says "Keeping … awake" while you work.
+If not, the usual causes are: the Windows machine is not connected, the feature
+is off, this machine has been idle longer than the chosen time, this machine is
+locked, or the first `Awake` after starting the daemon, after KWin restarts, or
+after unlocking is still pending (up to about 6 seconds after your first
+input). This cannot unlock a
+machine that has already locked.
 
 ## Known limitations
 

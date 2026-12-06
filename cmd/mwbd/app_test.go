@@ -2,12 +2,17 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/mamounalghaslan/plasma-mwb/internal/config"
+	"github.com/mamounalghaslan/plasma-mwb/internal/idle"
 	"github.com/mamounalghaslan/plasma-mwb/internal/network"
 	"github.com/mamounalghaslan/plasma-mwb/internal/state"
 )
@@ -462,6 +467,146 @@ func TestSetControlWindowsInFakeModeOnlyFlipsTheSnapshot(t *testing.T) {
 	}
 }
 
+func TestSetKeepAwakeRejectsBadMinutes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	store := state.NewStore()
+	a := newApp(path, &config.Config{Host: "h", Name: "n"}, store)
+	for _, m := range []uint32{0, 61} {
+		err := a.SetKeepAwake(true, false, m)
+		if err == nil || !strings.Contains(err.Error(), "1 to 60") {
+			t.Errorf("SetKeepAwake(minutes=%d) error = %v, want one mentioning 1 to 60", m, err)
+		}
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Error("config written for rejected minutes")
+	}
+	if store.Get().KeepAwake {
+		t.Error("KeepAwake published for rejected minutes")
+	}
+	if a.cfg.KeepWindowsAwake {
+		t.Error("config changed for rejected minutes")
+	}
+}
+
+func TestSetKeepAwakeRefusedWithoutAConfig(t *testing.T) {
+	a := newApp(filepath.Join(t.TempDir(), "config.toml"), nil, state.NewStore())
+	if err := a.SetKeepAwake(true, false, 1); err == nil {
+		t.Error("SetKeepAwake succeeded with no config")
+	}
+	b := newApp("", &config.Config{Host: "h"}, state.NewStore())
+	if err := b.SetKeepAwake(true, false, 1); err == nil {
+		t.Error("SetKeepAwake succeeded with nowhere to persist")
+	}
+}
+
+func TestSetKeepAwakePersistsAndPublishes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	store := state.NewStore()
+	a := newApp(path, &config.Config{Host: "h", Name: "n"}, store)
+
+	if err := a.SetKeepAwake(true, false, 3); err != nil {
+		t.Fatalf("SetKeepAwake: %v", err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.KeepWindowsAwake || cfg.KeepAwakeMinutes != 3 || cfg.KeepAwakeMatchLock {
+		t.Errorf("persisted config = %+v, want keep awake on, 3 minutes, match lock off", cfg)
+	}
+	snap := store.Get()
+	if !snap.KeepAwake || snap.KeepAwakeMinutes != 3 || snap.KeepAwakeMatchLock {
+		t.Errorf("snapshot = %+v, want keep awake on, 3 minutes, match lock off", snap)
+	}
+	if got := a.awakeSettings(); got != (awakeSettings{Enabled: true, Minutes: 3}) {
+		t.Errorf("awakeSettings = %+v", got)
+	}
+	if snap.LastError != "" || snap.Phase != state.Disconnected {
+		t.Errorf("SetKeepAwake touched LastError/Phase: %+v", snap)
+	}
+}
+
+func TestSetKeepAwakeFakeModeOnlyPublishes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	store := state.NewStore()
+	a := newApp(path, nil, store)
+	a.fake = true
+
+	if err := a.SetKeepAwake(true, true, 9); err != nil {
+		t.Fatalf("SetKeepAwake in --fake mode: %v", err)
+	}
+	snap := store.Get()
+	if !snap.KeepAwake || !snap.KeepAwakeMatchLock || snap.KeepAwakeMinutes != 9 {
+		t.Errorf("snapshot = %+v, want the call's values", snap)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Error("config file written in --fake mode")
+	}
+}
+
+// With no config (first run, --fake) the published interval is the default,
+// not 0, and so is the runner's.
+func TestKeepAwakeMinutesDefaultsWithoutAConfig(t *testing.T) {
+	store := state.NewStore()
+	a := newApp("", nil, store)
+	a.fake = true
+	if got := store.Get().KeepAwakeMinutes; got != config.DefaultKeepAwakeMinutes {
+		t.Errorf("published KeepAwakeMinutes = %d with no config, want %d", got, config.DefaultKeepAwakeMinutes)
+	}
+	if got := a.awakeSettings().Minutes; got != config.DefaultKeepAwakeMinutes {
+		t.Errorf("awakeSettings().Minutes = %d with no config, want %d", got, config.DefaultKeepAwakeMinutes)
+	}
+}
+
+// First run: SetConfig builds the config itself, so it must carry the default
+// interval that Load would have filled in.
+func TestSetConfigOnAFreshConfigKeepsTheKeepAwakeDefault(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	store := state.NewStore()
+	a := newApp(path, nil, store)
+	if err := a.SetConfig("192.168.1.10", ""); err != nil {
+		t.Fatalf("SetConfig: %v", err)
+	}
+	if got := a.awakeSettings().Minutes; got != config.DefaultKeepAwakeMinutes {
+		t.Errorf("awakeSettings().Minutes = %d after first-run SetConfig, want %d", got, config.DefaultKeepAwakeMinutes)
+	}
+	if got := store.Get().KeepAwakeMinutes; got != config.DefaultKeepAwakeMinutes {
+		t.Errorf("published KeepAwakeMinutes = %d, want %d", got, config.DefaultKeepAwakeMinutes)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.KeepAwakeMinutes != config.DefaultKeepAwakeMinutes {
+		t.Errorf("persisted minutes = %d, want %d", cfg.KeepAwakeMinutes, config.DefaultKeepAwakeMinutes)
+	}
+}
+
+// A config that was not read from a file can carry no interval; the runner
+// still gets one in range.
+func TestAwakeSettingsNeverReturnsAnOutOfRangeInterval(t *testing.T) {
+	a := newApp("", &config.Config{Host: "h"}, state.NewStore())
+	if got := a.awakeSettings().Minutes; got != config.DefaultKeepAwakeMinutes {
+		t.Errorf("Minutes = %d for a config without one, want %d", got, config.DefaultKeepAwakeMinutes)
+	}
+}
+
+func TestFakeTimelineShowsKeepingAwakeWhileRemoteHere(t *testing.T) {
+	store := state.NewStore()
+	seen := false
+	for _, step := range fakeTimeline() {
+		store.Update(step)
+		snap := store.Get()
+		if want := snap.Direction == state.DirectionRemoteHere; snap.KeepingAwake != want {
+			t.Fatalf("KeepingAwake = %v with Direction %q, want %v", snap.KeepingAwake, snap.Direction, want)
+		}
+		seen = seen || snap.KeepingAwake
+	}
+	if !seen {
+		t.Error("KeepingAwake never set during the lap")
+	}
+}
+
 // The --fake lap shows all three directions in the order the applet is
 // checked against, a reverse-control error, and a return to local.
 func TestFakeTimelineCyclesThroughTheDirections(t *testing.T) {
@@ -494,6 +639,158 @@ func TestFakeTimelineCyclesThroughTheDirections(t *testing.T) {
 	for i, e := range captureErrs {
 		if e != fakeCaptureErrors[i] {
 			t.Errorf("lap %d capture error = %q, want %q", i, e, fakeCaptureErrors[i])
+		}
+	}
+}
+
+// Shutdown stops the keep-awake runner, and waits for its watchers to be
+// gone, before the ByeBye goes out and the connection closes.
+func TestShutdownStopsAwakeBeforeByeBye(t *testing.T) {
+	var (
+		mu  sync.Mutex
+		log []string
+	)
+	note := func(s string) {
+		mu.Lock()
+		defer mu.Unlock()
+		log = append(log, s)
+	}
+	peer := &fakePeer{mirror: func(s string) { note(s) }}
+	started := make(chan struct{})
+	stopping := make(chan struct{})
+	release := make(chan struct{})
+	deps := awakeDeps{
+		watchIdle: func(ctx context.Context, _ chan<- idle.Event) error {
+			close(started)
+			<-ctx.Done()
+			close(stopping)
+			<-release // a watcher that is slow to wind down
+			note("watcher stopped")
+			return nil
+		},
+		watchLock: func(ctx context.Context, _ chan<- bool) error {
+			<-ctx.Done()
+			return nil
+		},
+		readLock: func() (localLock, error) { return localLock{}, nil },
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := state.NewStore()
+	a := newApp("", nil, store)
+	a.setAwake(newAwakeRunner(ctx, store, deps, awakeSettings{Enabled: true, Minutes: 1}))
+	if !a.setConn(peer) {
+		t.Fatal("setConn refused the connection")
+	}
+	<-started
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.closeOnCancel(ctx)
+	}()
+	cancel()
+	<-stopping
+	time.Sleep(50 * time.Millisecond)
+	if o := peer.order(); len(o) != 0 {
+		t.Fatalf("peer saw %v while a watcher was still running", o)
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not finish")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"watcher stopped", "ByeBye"}; !slices.Equal(log, want) {
+		t.Errorf("order = %v, want %v", log, want)
+	}
+	if o := peer.order(); !slices.Equal(o, []string{"ByeBye", "close"}) {
+		t.Errorf("peer saw %v, want ByeBye then close", o)
+	}
+}
+
+// runnerSettings reads the settings the keep-awake runner is working with.
+func runnerSettings(r *awakeRunner) awakeSettings {
+	var got awakeSettings
+	r.do(func() { got = r.settings })
+	return got
+}
+
+// A SetKeepAwake that arrives after the runner was built from the config but
+// before it is installed has no runner to tell. Installing re-applies the
+// config, so a disable in that window is not lost.
+func TestSetKeepAwakeBeforeInstallIsNotLost(t *testing.T) {
+	store := state.NewStore()
+	path := filepath.Join(t.TempDir(), "config.toml")
+	a := newApp(path, &config.Config{Host: "h", Name: "n", KeepWindowsAwake: true, KeepAwakeMinutes: 5}, store)
+	stale := a.awakeSettings()
+	if !stale.Enabled {
+		t.Fatal("setup: expected keep awake to start enabled")
+	}
+	h := newAwakeHarness(t, stale) // the runner as main builds it
+
+	if err := a.SetKeepAwake(false, false, 5); err != nil { // nobody to tell yet
+		t.Fatalf("SetKeepAwake: %v", err)
+	}
+	a.installAwake(h.r)
+
+	if got := runnerSettings(h.r); got.Enabled {
+		t.Errorf("runner settings = %+v after install, want keep awake off", got)
+	}
+	h.r.connected(awakePeer{conn: h.sender, id: 42, name: "fedora"})
+	h.advance(30 * time.Second)
+	h.wantSends(0)
+}
+
+// Calls that run at the same moment leave the runner with the settings the
+// config and the published properties ended on, whichever call ran last.
+func TestSetKeepAwakeConcurrentCallsLeaveTheLatestSettings(t *testing.T) {
+	store := state.NewStore()
+	path := filepath.Join(t.TempDir(), "config.toml")
+	a := newApp(path, &config.Config{Host: "h", Name: "n"}, store)
+	h := newAwakeHarness(t, a.awakeSettings())
+	a.installAwake(h.r)
+	// Every enable starts watchers that announce themselves; nobody is
+	// listening in this test, so take the announcements off the channels
+	// rather than let the buffer fill and hold a watcher up.
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	go func() {
+		for {
+			select {
+			case <-h.idleCalls:
+			case <-h.lockCalls:
+			case <-stop:
+				return
+			}
+		}
+	}()
+
+	for round := 0; round < 40; round++ {
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				// Odd calls enable, even calls disable.
+				if err := a.SetKeepAwake(i%2 == 1, false, uint32(1+i)); err != nil {
+					t.Errorf("SetKeepAwake: %v", err)
+				}
+			}()
+		}
+		wg.Wait()
+
+		want := a.awakeSettings()
+		if got := runnerSettings(h.r); got != want {
+			t.Fatalf("round %d: runner settings = %+v, config = %+v", round, got, want)
+		}
+		snap := store.Get()
+		if snap.KeepAwake != want.Enabled || snap.KeepAwakeMinutes != uint32(want.Minutes) {
+			t.Fatalf("round %d: published %v/%d, config = %+v", round, snap.KeepAwake, snap.KeepAwakeMinutes, want)
 		}
 	}
 }
