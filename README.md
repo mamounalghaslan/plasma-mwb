@@ -129,8 +129,8 @@ or newer on Wayland.
 
 A company-managed Windows machine often locks after a few minutes without
 input, and while it is locked Mouse Without Borders closes its port, so the
-link drops until someone unlocks it. Working on this machine does not count as
-input there. To change that, open the widget's settings and tick **Keep the
+link drops until someone unlocks it. Windows only sees its own keyboard and
+mouse, not the ones you are using here. To change that, open the widget's settings and tick **Keep the
 Windows machine awake while I'm using this machine**. It takes effect at once
 and is remembered across restarts. It is off by default.
 
@@ -154,17 +154,16 @@ shows "Keeping *name* awake" while they are going out.
   with Meta+L, and does not resume until you have unlocked and used the
   keyboard or mouse again. Typing the password does not count.
 - **Starting.** Use has to be seen before anything is sent, so after starting
-  the daemon, reconnecting or unlocking, the first `Awake` goes out a few
-  seconds after your first input. If the idle state cannot be read, nothing is
+  the daemon, reconnecting or unlocking, the first `Awake` goes out up
+  to about 6 seconds after your first input. If the idle state cannot be read, nothing is
   sent.
 - **Requirements.** A Wayland session whose compositor supports
   `ext_idle_notifier_v1` version 2 (KWin on Plasma 6 does). If it does not, the
   widget says so under the checkbox and in the popup; see Troubleshooting.
 
 This replicates what Mouse Without Borders itself does between Windows
-machines ("Block screen saver on other machines"), which has to be on in
-Mouse Without Borders on Windows. It keeps that machine from locking while
-someone is working at this one, so use it only where that is acceptable to the
+machines ("Block screen saver on other machines"). It keeps that machine from
+locking while someone is working at this one, so use it only where that is acceptable to the
 Windows machine's owner and any policy that applies to it.
 
 The icon stays in the panel even when disconnected, deliberately: the one
@@ -383,10 +382,11 @@ before sending resumes.
 cannot tell whether this machine is locked, and retries until it can.
 
 **Windows still locks.** Check the popup says "Keeping … awake" while you work.
-If not: the machine is not connected, the feature is off, or this machine has
-been idle longer than the chosen time. If it does, check **Block screen saver on
-other machines** is on in Mouse Without Borders on Windows. This cannot unlock
-a machine that has already locked.
+If not, the usual causes are: the Windows machine is not connected, the feature
+is off, this machine has been idle longer than the chosen time, this machine is
+locked, or the first `Awake` after starting, reconnecting or unlocking is still
+pending (up to about 6 seconds after your first input). This cannot unlock a
+machine that has already locked.
 
 ## Known limitations
 

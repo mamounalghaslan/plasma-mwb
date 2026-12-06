@@ -50,15 +50,17 @@ type Config struct {
 	// Empty assumes 16:9.
 	WindowsScreen string `toml:"windows_screen,omitempty"`
 
-	// KeepWindowsAwake sends the peer a periodic nudge while this machine is
-	// in use, so Windows does not lock or sleep under an active user. Off by
-	// default.
+	// KeepWindowsAwake sends the peer a periodic Awake packet while this
+	// machine is in use, so Windows does not lock under an active user. Off
+	// by default.
 	KeepWindowsAwake bool `toml:"keep_windows_awake"`
-	// KeepAwakeMinutes is how often the nudge is sent, from MinKeepAwakeMinutes
-	// to MaxKeepAwakeMinutes. Load fills in DefaultKeepAwakeMinutes when unset.
+	// KeepAwakeMinutes is how long this machine may be idle before keep-awake
+	// stops sending, from MinKeepAwakeMinutes to MaxKeepAwakeMinutes. Load
+	// fills in DefaultKeepAwakeMinutes when unset.
 	KeepAwakeMinutes int `toml:"keep_awake_minutes,omitempty"`
-	// KeepAwakeMatchLock makes the keep-awake follow this machine's lock
-	// state instead of only its input activity.
+	// KeepAwakeMatchLock uses Plasma's own screen lock timeout as the idle
+	// threshold instead of KeepAwakeMinutes (which applies when automatic
+	// lock is off).
 	KeepAwakeMatchLock bool `toml:"keep_awake_match_lock"`
 }
 
