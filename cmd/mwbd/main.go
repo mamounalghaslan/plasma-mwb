@@ -226,7 +226,7 @@ func run() error {
 	// Keep-awake: keeps a Windows peer from locking while this machine is in
 	// use. It idles until enabled, and stops the watchers it started on
 	// shutdown (closeOnCancel).
-	a.setAwake(newAwakeRunner(ctx, store, realAwakeDeps(), a.awakeSettings()))
+	a.installAwake(newAwakeRunner(ctx, store, realAwakeDeps(), a.awakeSettings()))
 
 	// Watch for monitors appearing or disappearing while a connection is up.
 	// connectLoop re-detects before every dial, but heartbeats now keep links

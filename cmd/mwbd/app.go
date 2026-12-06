@@ -49,6 +49,12 @@ type app struct {
 	// run() has built it. Guarded by mu, like capture.
 	awake *awakeRunner
 
+	// awakeMu serialises SetKeepAwake from the config change through the
+	// runner's settings and the published properties, and installing the
+	// runner at startup, so the runner always ends up with the latest
+	// settings. Lock order: awakeMu before mu.
+	awakeMu sync.Mutex
+
 	// fake is set before the service is exported and never changes: in --fake
 	// mode there is no config file and no capture runner.
 	fake bool
@@ -76,7 +82,7 @@ func newApp(cfgPath string, cfg *config.Config, store *state.Store) *app {
 	if cfg != nil {
 		screen = cfg.WindowsScreen
 	}
-	// The keep-awake settings are seeded here too, with the default interval
+	// The keep-awake settings are seeded here too, with the default idle time
 	// when there is no config (first run, --fake), so the property is never 0.
 	awake := awakeSettingsFrom(cfg)
 	store.Update(func(s *state.Snapshot) {
@@ -459,6 +465,17 @@ func (a *app) setAwake(r *awakeRunner) {
 	a.mu.Unlock()
 }
 
+// installAwake installs the keep-awake runner and brings it up to the current
+// config. A SetKeepAwake that landed before the runner was installed changed
+// the config but had no runner to tell, so the settings are re-applied under
+// awakeMu, which SetKeepAwake also holds.
+func (a *app) installAwake(r *awakeRunner) {
+	a.awakeMu.Lock()
+	defer a.awakeMu.Unlock()
+	a.setAwake(r)
+	r.setSettings(a.awakeSettings())
+}
+
 func (a *app) awakeRunner() *awakeRunner {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -473,7 +490,7 @@ func (a *app) awakeSettings() awakeSettings {
 }
 
 // awakeSettingsFrom reads the keep-awake settings from cfg, which may be nil.
-// The interval is never outside MinKeepAwakeMinutes to MaxKeepAwakeMinutes: a
+// The idle time is never outside MinKeepAwakeMinutes to MaxKeepAwakeMinutes: a
 // config that was not read from a file (first run) has none, and gets the
 // default.
 func awakeSettingsFrom(cfg *config.Config) awakeSettings {
@@ -576,13 +593,14 @@ func (a *app) SetControlWindows(on bool) error {
 }
 
 // SetKeepAwake turns keep-Windows-awake on or off, sets whether it follows
-// this machine's lock timeout, and sets the nudge interval, then persists
-// them. The interval must be MinKeepAwakeMinutes to MaxKeepAwakeMinutes.
+// this machine's lock timeout, and sets the idle time in minutes (how long
+// the user may be idle before Awake stops), then persists them. The idle time
+// must be MinKeepAwakeMinutes to MaxKeepAwakeMinutes.
 //
 // In --fake mode only the published properties change: nothing is written.
 func (a *app) SetKeepAwake(enabled, matchLock bool, minutes uint32) error {
 	if minutes < config.MinKeepAwakeMinutes || minutes > config.MaxKeepAwakeMinutes {
-		return fmt.Errorf("keep-awake interval must be %d to %d minutes, got %d",
+		return fmt.Errorf("keep-awake idle time must be %d to %d minutes, got %d",
 			config.MinKeepAwakeMinutes, config.MaxKeepAwakeMinutes, minutes)
 	}
 	publish := func() {
@@ -597,6 +615,10 @@ func (a *app) SetKeepAwake(enabled, matchLock bool, minutes uint32) error {
 	if a.cfgPath == "" {
 		return fmt.Errorf("no config path: SetKeepAwake is disabled in --fake mode")
 	}
+	// Held to the end of publish, so two calls cannot leave the runner with
+	// the older of their settings.
+	a.awakeMu.Lock()
+	defer a.awakeMu.Unlock()
 	a.mu.Lock()
 	if a.cfg == nil {
 		a.mu.Unlock()

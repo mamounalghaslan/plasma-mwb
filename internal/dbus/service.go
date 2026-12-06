@@ -150,7 +150,7 @@ func (s *Service) SetWindowsScreen(size string) *godbus.Error {
 }
 
 // SetKeepAwake turns the keep-Windows-awake feature on or off, sets whether it
-// follows this machine's lock timeout, and sets the nudge interval in minutes
+// follows this machine's lock timeout, and sets the idle time in minutes
 // (1 to 60): it persists the choice and applies it at once.
 func (s *Service) SetKeepAwake(enabled, matchLock bool, minutes uint32) *godbus.Error {
 	if err := s.actions.SetKeepAwake(enabled, matchLock, minutes); err != nil {

@@ -712,3 +712,85 @@ func TestShutdownStopsAwakeBeforeByeBye(t *testing.T) {
 		t.Errorf("peer saw %v, want ByeBye then close", o)
 	}
 }
+
+// runnerSettings reads the settings the keep-awake runner is working with.
+func runnerSettings(r *awakeRunner) awakeSettings {
+	var got awakeSettings
+	r.do(func() { got = r.settings })
+	return got
+}
+
+// A SetKeepAwake that arrives after the runner was built from the config but
+// before it is installed has no runner to tell. Installing re-applies the
+// config, so a disable in that window is not lost.
+func TestSetKeepAwakeBeforeInstallIsNotLost(t *testing.T) {
+	store := state.NewStore()
+	path := filepath.Join(t.TempDir(), "config.toml")
+	a := newApp(path, &config.Config{Host: "h", Name: "n", KeepWindowsAwake: true, KeepAwakeMinutes: 5}, store)
+	stale := a.awakeSettings()
+	if !stale.Enabled {
+		t.Fatal("setup: expected keep awake to start enabled")
+	}
+	h := newAwakeHarness(t, stale) // the runner as main builds it
+
+	if err := a.SetKeepAwake(false, false, 5); err != nil { // nobody to tell yet
+		t.Fatalf("SetKeepAwake: %v", err)
+	}
+	a.installAwake(h.r)
+
+	if got := runnerSettings(h.r); got.Enabled {
+		t.Errorf("runner settings = %+v after install, want keep awake off", got)
+	}
+	h.r.connected(awakePeer{conn: h.sender, id: 42, name: "fedora"})
+	h.advance(30 * time.Second)
+	h.wantSends(0)
+}
+
+// Calls that run at the same moment leave the runner with the settings the
+// config and the published properties ended on, whichever call ran last.
+func TestSetKeepAwakeConcurrentCallsLeaveTheLatestSettings(t *testing.T) {
+	store := state.NewStore()
+	path := filepath.Join(t.TempDir(), "config.toml")
+	a := newApp(path, &config.Config{Host: "h", Name: "n"}, store)
+	h := newAwakeHarness(t, a.awakeSettings())
+	a.installAwake(h.r)
+	// Every enable starts watchers that announce themselves; nobody is
+	// listening in this test, so take the announcements off the channels
+	// rather than let the buffer fill and hold a watcher up.
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	go func() {
+		for {
+			select {
+			case <-h.idleCalls:
+			case <-h.lockCalls:
+			case <-stop:
+				return
+			}
+		}
+	}()
+
+	for round := 0; round < 40; round++ {
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				// Odd calls enable, even calls disable.
+				if err := a.SetKeepAwake(i%2 == 1, false, uint32(1+i)); err != nil {
+					t.Errorf("SetKeepAwake: %v", err)
+				}
+			}()
+		}
+		wg.Wait()
+
+		want := a.awakeSettings()
+		if got := runnerSettings(h.r); got != want {
+			t.Fatalf("round %d: runner settings = %+v, config = %+v", round, got, want)
+		}
+		snap := store.Get()
+		if snap.KeepAwake != want.Enabled || snap.KeepAwakeMinutes != uint32(want.Minutes) {
+			t.Fatalf("round %d: published %v/%d, config = %+v", round, snap.KeepAwake, snap.KeepAwakeMinutes, want)
+		}
+	}
+}
