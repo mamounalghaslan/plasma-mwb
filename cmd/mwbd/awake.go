@@ -307,7 +307,23 @@ func (r *awakeRunner) catchUp() {
 	}
 }
 
+// drainIdle handles the idle events that are already waiting. A timer and an
+// event that are both ready are picked in random order by select, and a
+// deadline that ran first would judge activity without an event that
+// happened before it: the one case where that could send an unproven Awake.
+func (r *awakeRunner) drainIdle() {
+	for r.watch != nil {
+		select {
+		case ev := <-r.watch.idle:
+			r.onIdle(ev)
+		default:
+			return
+		}
+	}
+}
+
 func (r *awakeRunner) onTick() {
+	r.drainIdle()
 	was := r.eligible
 	r.evaluate() // sends on becoming eligible
 	if was && r.eligible {
@@ -322,6 +338,7 @@ func (r *awakeRunner) onPoll() {
 }
 
 func (r *awakeRunner) onDeadline() {
+	r.drainIdle()
 	r.deadline = nil
 	r.deadlineAt = time.Time{}
 	r.evaluate()

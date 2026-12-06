@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	godbus "github.com/godbus/dbus/v5"
 )
@@ -16,6 +17,10 @@ const (
 	// screenLockBuffer is the capacity of the channel godbus delivers
 	// signals into. Lock changes are rare; this only absorbs a burst.
 	screenLockBuffer = 16
+	// getActiveTimeout bounds the initial GetActive call. A ScreenSaver
+	// service that accepts but never answers would otherwise leave the lock
+	// state unknown with no error and no retry.
+	getActiveTimeout = 5 * time.Second
 )
 
 // watchScreenLock sends whether the screen is locked: the current state
@@ -54,8 +59,10 @@ func watchScreenLock(ctx context.Context, out chan<- bool) error {
 	}
 
 	var active bool
+	callCtx, cancel := context.WithTimeout(ctx, getActiveTimeout)
+	defer cancel()
 	call := bus.Object(screenSaverName, screenSaverPath).
-		CallWithContext(ctx, screenSaverIface+".GetActive", 0)
+		CallWithContext(callCtx, screenSaverIface+".GetActive", 0)
 	if err := call.Store(&active); err != nil {
 		return ctxOr(ctx, fmt.Errorf("GetActive: %w", err))
 	}

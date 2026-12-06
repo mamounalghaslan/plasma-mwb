@@ -261,6 +261,19 @@ func (h *awakeHarness) advance(d time.Duration) {
 // settle returns once the runner has handled everything already delivered.
 func (h *awakeHarness) settle() { h.r.do(func() {}) }
 
+// nextSleep returns the next back-off the runner asked for, failing the test
+// rather than hanging when there is none.
+func (h *awakeHarness) nextSleep() time.Duration {
+	h.t.Helper()
+	select {
+	case d := <-h.sleeps:
+		return d
+	case <-time.After(time.Second):
+		h.t.Fatal("runner did not back off")
+		return 0
+	}
+}
+
 func (h *awakeHarness) snap() state.Snapshot { return h.store.Get() }
 
 func (h *awakeHarness) wantSends(n int) {
@@ -428,7 +441,7 @@ func TestAwakeBackOffGrowsAndResets(t *testing.T) {
 	for n := 0; n < 3; n++ {
 		ic := nextCall(t, h.idleCalls)
 		ic.ret <- errors.New("idle: wl_display error")
-		if d := <-h.sleeps; d != retryDelay(n) {
+		if d := h.nextSleep(); d != retryDelay(n) {
 			t.Fatalf("back-off %d = %v, want %v", n, d, retryDelay(n))
 		}
 	}
@@ -436,7 +449,7 @@ func TestAwakeBackOffGrowsAndResets(t *testing.T) {
 	h.idleEvent(ic, idle.Started)
 	h.settle()
 	ic.ret <- fmt.Errorf("idle: read: %w", io.EOF)
-	if d := <-h.sleeps; d != retryDelay(0) {
+	if d := h.nextSleep(); d != retryDelay(0) {
 		t.Fatalf("back-off after a start = %v, want %v", d, retryDelay(0))
 	}
 }
@@ -465,7 +478,7 @@ func TestAwakeReportsLockStateError(t *testing.T) {
 	want := "cannot read the screen lock state; retrying"
 	waitUntil(t, func() bool { return h.snap().KeepAwakeError == want })
 	h.wantKeeping(false)
-	<-h.sleeps
+	h.nextSleep()
 	lc = nextCall(t, h.lockCalls)
 	handTo(t, lc, false) // unlocked after a gap: proof starts over
 	h.settle()
@@ -630,10 +643,10 @@ func TestAwakeLogsTransitions(t *testing.T) {
 	h.settle()
 
 	ic.ret <- fmt.Errorf("idle: read: %w", io.EOF)
-	<-h.sleeps
+	h.nextSleep()
 	ic = nextCall(t, h.idleCalls)
 	ic.ret <- fmt.Errorf("idle: read: %w", io.EOF) // the retry fails too
-	<-h.sleeps
+	h.nextSleep()
 	ic = nextCall(t, h.idleCalls)
 	h.idleEvent(ic, idle.Started)
 	h.r.setSettings(awakeSettings{Minutes: 1})
@@ -655,5 +668,47 @@ func TestAwakeLogsTransitions(t *testing.T) {
 		if got := logCount(logs, tc.parts...); got != tc.want {
 			t.Errorf("%d log lines with %q, want %d\n%s", got, tc.parts, tc.want, logs.String())
 		}
+	}
+}
+
+// When the proof deadline and an Idled event that happened just before it are
+// both ready, the event is handled first: the user was not provably active,
+// so no Awake goes out. select picks at random, so repeat.
+func TestAwakeQueuedIdleEventBeatsTheProofDeadline(t *testing.T) {
+	for i := 0; i < 25; i++ {
+		h := newAwakeHarness(t, oneMinute)
+		h.r.connected(awakePeer{conn: h.sender, id: 42, name: "fedora"})
+		ic := nextCall(t, h.idleCalls)
+		lc := nextCall(t, h.lockCalls)
+		handTo(t, lc, false)
+		h.idleEvent(ic, idle.Started)
+		h.advance(5 * time.Second)
+
+		// Hold the loop up, as a stalled send would, while the Idled event
+		// (stamped now) and the proof deadline (one second on) both fall due.
+		entered, release := make(chan struct{}), make(chan struct{})
+		go h.r.do(func() {
+			close(entered)
+			<-release
+		})
+		<-entered
+		idledAt := h.clock.Now()
+		sent := make(chan struct{})
+		go func() {
+			defer close(sent)
+			select {
+			case ic.out <- idle.Event{Kind: idle.Idled, At: idledAt}:
+			case <-time.After(time.Second):
+			}
+		}()
+		time.Sleep(50 * time.Millisecond) // let the send block, event queued
+		h.clock.Advance(time.Second)
+		close(release)
+		<-sent
+		h.settle()
+
+		h.wantSends(0)
+		h.wantKeeping(false)
+		h.r.shutdown()
 	}
 }

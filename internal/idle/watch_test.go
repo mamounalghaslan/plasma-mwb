@@ -365,7 +365,11 @@ func started(t *testing.T, ctx context.Context, out chan Event) (*fakeCompositor
 		return comp.send(s.Callback, 0, appendUint32(nil, 2))
 	})
 	errc := startWatch(ctx, conn, time.Second, out)
-	<-ready
+	select {
+	case <-ready:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fake compositor did not finish advertising")
+	}
 	return comp, errc
 }
 

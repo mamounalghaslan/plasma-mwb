@@ -46,6 +46,11 @@ func (a *activity) unlocked(now time.Time) {
 }
 
 func (a *activity) idled(now time.Time) {
+	// The protocol never sends a second idled without a resumed. If it did,
+	// taking it at its word would move idledAt later, i.e. claim later input.
+	if a.idle {
+		return
+	}
 	if a.stayedActive(now) {
 		a.proven = true
 	}

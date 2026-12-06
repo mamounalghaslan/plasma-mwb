@@ -86,3 +86,15 @@ func TestActivityZeroValueIsUnknown(t *testing.T) {
 	var a activity
 	expectInput(t, &a, activityT0, time.Time{}, false)
 }
+
+// A second idled without a resumed in between must not move the idle time
+// later: that would claim input that did not happen.
+func TestActivityRepeatedIdledKeepsTheFirst(t *testing.T) {
+	var a activity
+	a.started(activityT0)
+	a.idled(activityT0.Add(10 * time.Second)) // idled before proof: unproven
+	a.resumed(activityT0.Add(12 * time.Second))
+	a.idled(activityT0.Add(20 * time.Second))
+	a.idled(activityT0.Add(50 * time.Second)) // repeated, ignored
+	expectInput(t, &a, activityT0.Add(60*time.Second), activityT0.Add(15*time.Second), true)
+}
